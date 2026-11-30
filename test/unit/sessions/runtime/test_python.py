@@ -17,6 +17,7 @@ from deadline_worker_agent.sessions.runtime import (
     SessionRuntimeConfig,
 )
 from deadline_worker_agent.sessions.runtime import python as python_module
+from deadline_worker_agent._session_runtime_kind import SessionRuntimeKind
 from deadline_worker_agent.sessions.runtime.python import PythonSessionRuntime
 
 
@@ -42,6 +43,14 @@ def mock_openjd_session() -> Generator[MagicMock, None, None]:
 
 
 class TestPythonSessionRuntimeConstruction:
+    def test_adapter_identity(
+        self, runtime_config: SessionRuntimeConfig, mock_openjd_session: MagicMock
+    ) -> None:
+        runtime = PythonSessionRuntime(runtime_config)
+
+        assert PythonSessionRuntime.kind is SessionRuntimeKind.PYTHON
+        assert runtime.session_id == "session-1"
+
     def test_construction_when_default_config_delegates_to_openjd_session(
         self, runtime_config: SessionRuntimeConfig, mock_openjd_session: MagicMock
     ) -> None:

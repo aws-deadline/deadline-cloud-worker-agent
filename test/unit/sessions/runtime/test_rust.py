@@ -16,6 +16,8 @@ import pytest
 from openjd.model._types import ParameterValue, ParameterValueType
 from openjd.model._v1.types import ModelProfile, SpecificationRevision
 
+from deadline_worker_agent._runtime_attribution import RuntimeAttribution, runtime_attribution
+from deadline_worker_agent._session_runtime_kind import SessionRuntimeKind
 from deadline_worker_agent.file_system_operations import FileSystemPermissionEnum
 from deadline_worker_agent.sessions.job_entities.environment_details import EnvironmentDetails
 from deadline_worker_agent.sessions.runtime import SessionRuntime, SessionRuntimeConfig
@@ -1120,6 +1122,54 @@ class TestRuntimeCrashConversion:
         with pytest.raises(SessionRuntimeCrashError, match="_FakePanic") as exc_info:
             runtime.extend_path_mapping_rules(rules=[])
         assert isinstance(exc_info.value.__cause__, _FakePanic)
+
+
+class TestRuntimeErrorAttribution:
+    """Errors escaping the adapter name the Rust runtime and the session, so an
+    agent crash caused by one can be attributed in telemetry."""
+
+    def test_adapter_identity(
+        self, runtime_config: SessionRuntimeConfig, mock_rust_session: MagicMock
+    ) -> None:
+        runtime = RustSessionRuntime(runtime_config)
+
+        assert RustSessionRuntime.kind is SessionRuntimeKind.RUST
+        assert runtime.session_id == "session-1"
+
+    def test_runtime_error_from_v1_call_is_attributed(
+        self, runtime_config: SessionRuntimeConfig, mock_rust_session: MagicMock
+    ) -> None:
+        runtime = RustSessionRuntime(runtime_config)
+        mock_rust_session.return_value.cancel_action.side_effect = RuntimeError(
+            "Cannot cancel: session is busy with an action"
+        )
+
+        with pytest.raises(RuntimeError) as exc_info:
+            runtime.cancel_action()
+
+        assert runtime_attribution(exc_info.value) == RuntimeAttribution("rust", "session-1")
+
+    def test_converted_panic_is_attributed(
+        self, runtime_config: SessionRuntimeConfig, mock_rust_session: MagicMock
+    ) -> None:
+        runtime = RustSessionRuntime(runtime_config)
+        mock_rust_session.return_value.cleanup.side_effect = _FakePanic("panicked in cleanup")
+
+        with pytest.raises(SessionRuntimeCrashError) as exc_info:
+            runtime.cleanup()
+
+        assert runtime_attribution(exc_info.value) == RuntimeAttribution("rust", "session-1")
+
+    def test_construction_failure_is_attributed(
+        self, runtime_config: SessionRuntimeConfig, mock_rust_session: MagicMock
+    ) -> None:
+        """The native session rejecting the job at construction names the session too."""
+        mock_rust_session.side_effect = RuntimeError("native session rejected the job")
+
+        with pytest.raises(RuntimeError) as exc_info:
+            RustSessionRuntime(runtime_config)
+
+        assert runtime_attribution(exc_info.value) == RuntimeAttribution("rust", "session-1")
 
 
 class TestResolvedSymbolTableForwarding:

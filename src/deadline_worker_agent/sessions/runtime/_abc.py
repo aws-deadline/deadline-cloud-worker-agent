@@ -6,7 +6,9 @@ from abc import ABC, abstractmethod
 from datetime import timedelta
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, TypeVar
+
+from ..._runtime_attribution import attribute_to_runtime
 
 if TYPE_CHECKING:
     from openjd.sessions import (
@@ -16,6 +18,8 @@ if TYPE_CHECKING:
         PathMappingRule,
         StepScriptModel,
     )
+
+    from ..._session_runtime_kind import SessionRuntimeKind
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -46,19 +50,42 @@ class ResolvedSymbolTableError(Exception):
     """
 
 
+def _attribute_to_adapter(exc: BaseException, adapter: Any) -> None:
+    """Tags exc with the kind and session of the adapter it escaped from, if known."""
+    if not isinstance(adapter, SessionRuntime):
+        return
+    kind = getattr(adapter, "kind", None)
+    session_id = getattr(adapter, "session_id", None)
+    if kind is None or session_id is None:
+        return
+    attribute_to_runtime(exc, runtime_kind=kind.value, session_id=session_id)
+
+
 def convert_runtime_crashes(method: _F) -> _F:
-    """Converts BaseException escapes from a runtime adapter method into
-    SessionRuntimeCrashError. Regular Exceptions and interpreter control-flow
-    exceptions (KeyboardInterrupt, SystemExit) propagate unchanged."""
+    """Marks a runtime adapter method as the boundary between the agent and a
+    session runtime.
+
+    BaseException escapes are converted into SessionRuntimeCrashError. Regular
+    Exceptions and interpreter control-flow exceptions (KeyboardInterrupt,
+    SystemExit) propagate unchanged. Every escaping Exception, converted or
+    not, is tagged with the adapter's runtime kind and session id (see
+    ``_runtime_attribution.runtime_attribution``) so a crash that reaches the
+    agent's top level can be attributed to the runtime and session it came
+    from."""
 
     @wraps(method)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return method(*args, **kwargs)
-        except (Exception, KeyboardInterrupt, SystemExit):
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as e:
+            _attribute_to_adapter(e, args[0] if args else None)
             raise
         except BaseException as e:
-            raise SessionRuntimeCrashError(f"session runtime crashed: {type(e).__name__}") from e
+            crash = SessionRuntimeCrashError(f"session runtime crashed: {type(e).__name__}")
+            _attribute_to_adapter(crash, args[0] if args else None)
+            raise crash from e
 
     return wrapper  # type: ignore[return-value]
 
@@ -68,6 +95,13 @@ class SessionRuntime(ABC):
 
     Mirrors ``openjd.sessions.Session``'s public surface 1:1.
     """
+
+    kind: ClassVar[SessionRuntimeKind]
+    """The runtime this adapter implements. Set by each concrete adapter."""
+
+    session_id: str
+    """The session this runtime instance serves. Adapters set it first thing in
+    ``__init__`` so a construction failure is attributable too."""
 
     @abstractmethod
     def enter_environment(

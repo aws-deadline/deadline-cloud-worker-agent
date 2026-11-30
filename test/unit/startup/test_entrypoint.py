@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from deadline_worker_agent._runtime_attribution import attribute_to_runtime
 from deadline_worker_agent.api_models import WorkerStatus
 from deadline_worker_agent.config import Configuration, ConfigurationError
 from deadline_worker_agent.errors import ServiceShutdown
@@ -239,7 +240,34 @@ def test_worker_run_exception(
     logger_exception: MagicMock = logger.exception
     logger_exception.assert_called_once_with("Worker Agent abnormal exit: %s", exception)
     sys_exit_mock.assert_called_once_with(1)
-    telemetry_mock.assert_called_once_with(exception_type=str(type(exception)))
+    telemetry_mock.assert_called_once_with(
+        exception_type=str(type(exception)), runtime_kind=None, session_id=None
+    )
+
+
+@patch.object(entrypoint_mod, "record_uncaught_exception_telemetry_event")
+@patch.object(entrypoint_mod.sys, "exit")
+def test_worker_run_exception_attributed_to_session_runtime(
+    sys_exit_mock: MagicMock,
+    telemetry_mock: MagicMock,
+    mock_worker_run: MagicMock,
+) -> None:
+    """An uncaught exception that escaped a session runtime is reported with the
+    runtime kind and session id it came from."""
+    # GIVEN
+    exception = RuntimeError("native session failure")
+    attribute_to_runtime(exception, runtime_kind="rust", session_id="session-abc123")
+    mock_worker_run.side_effect = exception
+
+    with patch.object(entrypoint_mod, "_logger"):
+        # WHEN
+        entrypoint()
+
+    # THEN
+    sys_exit_mock.assert_called_once_with(1)
+    telemetry_mock.assert_called_once_with(
+        exception_type=str(type(exception)), runtime_kind="rust", session_id="session-abc123"
+    )
 
 
 def test_configuration_load(
