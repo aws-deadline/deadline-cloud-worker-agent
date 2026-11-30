@@ -58,7 +58,10 @@ from deadline.job_attachments.progress_tracker import ProgressReportMetadata
 
 from ..scheduler.session_action_status import SessionActionStatus
 from ..sessions.errors import SessionActionError
-from ..aws.deadline import record_runtime_failure_telemetry_event
+from ..aws.deadline import (
+    record_runtime_construction_telemetry_event,
+    record_runtime_failure_telemetry_event,
+)
 from ._extensions import session_extensions
 from .runtime._abc import SessionRuntimeCrashError
 from .runtime import (
@@ -212,22 +215,29 @@ class Session:
         def openjd_session_action_callback(session_id: str, action_status: ActionStatus) -> None:
             self.update_action(action_status)
 
-        self._runtime: SessionRuntime = create_session_runtime(
-            session_runtime_kind,
-            SessionRuntimeConfig(
-                session_id=self._id,
-                job_parameter_values=self._job_details.parameters,
-                path_mapping_rules=self._job_details.path_mapping_rules,
-                retain_working_dir=self._retain_session_dir,
-                user=self._os_user,
-                action_callback=openjd_session_action_callback,
-                os_env_vars=self._env,
-                session_root_directory=session_root_dir,
-                spec_revision="2023-09",
-                supported_extensions=session_extensions(self._job_details.extensions),
-                resolved_symbol_table_json=resolved_symbol_table_json,
-            ),
+        runtime_config = SessionRuntimeConfig(
+            session_id=self._id,
+            job_parameter_values=self._job_details.parameters,
+            path_mapping_rules=self._job_details.path_mapping_rules,
+            retain_working_dir=self._retain_session_dir,
+            user=self._os_user,
+            action_callback=openjd_session_action_callback,
+            os_env_vars=self._env,
+            session_root_directory=session_root_dir,
+            spec_revision="2023-09",
+            supported_extensions=session_extensions(self._job_details.extensions),
+            resolved_symbol_table_json=resolved_symbol_table_json,
         )
+        try:
+            self._runtime: SessionRuntime = create_session_runtime(
+                session_runtime_kind, runtime_config
+            )
+        except Exception as e:
+            # Report the failed construction with the runtime it was for, then
+            # let the caller's per-session failure handling take over.
+            self._record_runtime_construction(succeeded=False, error_type=type(e).__name__)
+            raise
+        self._record_runtime_construction(succeeded=True, error_type=None)
 
         self._queue = queue
         self._stop = Event()
@@ -240,6 +250,17 @@ class Session:
         # 3. We're already capturing it to send to cloudwatch.
         self.logger = LoggerAdapter(OPENJD_LOG, extra={"session_id": self._id})
         self._action_output_log_filter = None
+
+    def _record_runtime_construction(self, *, succeeded: bool, error_type: str | None) -> None:
+        record_runtime_construction_telemetry_event(
+            runtime_kind=self._session_runtime_kind.value,
+            succeeded=succeeded,
+            error_type=error_type,
+            session_id=self._id,
+            queue_id=self._queue_id,
+            farm_id=self._farm_id,
+            region=self._region,
+        )
 
     @property
     def runtime(self) -> SessionRuntime:

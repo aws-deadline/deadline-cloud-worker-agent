@@ -977,6 +977,41 @@ def record_runtime_failure_telemetry_event(
         _logger.warning("Failed to record runtime failure telemetry event: %s", e)
 
 
+def record_runtime_construction_telemetry_event(
+    *,
+    runtime_kind: str,
+    succeeded: bool,
+    error_type: Optional[str],
+    session_id: str,
+    queue_id: str,
+    farm_id: str,
+    region: Optional[str],
+) -> None:
+    """Records a com.amazon.rum.deadline.worker_agent.runtime_construction telemetry event
+    once per session, capturing whether the selected session runtime was constructed.
+
+    Unlike runtime_failure, this is emitted on success too, so the successful
+    constructions per runtime are the denominator for the failures.
+
+    Telemetry failures are reduced to a log warning and never propagate.
+    """
+    try:
+        _get_deadline_telemetry_client().record_event(
+            event_type="com.amazon.rum.deadline.worker_agent.runtime_construction",
+            event_details={
+                "runtime_kind": runtime_kind,
+                "succeeded": succeeded,
+                "error_type": error_type,
+                "session_id": session_id,
+                "queue_id": queue_id,
+                "farm_id": farm_id,
+                "region": region,
+            },
+        )
+    except Exception as e:
+        _logger.warning("Failed to record runtime construction telemetry event: %s", e)
+
+
 def _record_attachment_download_filesystem_event(queue_id: str, file_system: str) -> None:
     """Calls the telemetry client to record what filesystem was used"""
     details: Dict[str, Any] = {"queue_id": queue_id, "filesystem": file_system}
