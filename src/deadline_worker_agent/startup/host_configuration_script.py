@@ -206,7 +206,7 @@ class _HostConfigTimer:
                 break
 
 
-FLEET_CREDENTIAL_PROCESS_ENV_VAR = "DEADLINE_FLEET_CREDENTIAL_PROCESS"
+FLEET_CREDENTIAL_PROCESS_ENV_VAR = "DEADLINE_FLEET_ROLE_CREDENTIAL_PROCESS"
 """Environment variable that gives the host configuration script the path to a credential process
 for the Fleet Role. See HostConfigurationScriptRunner._install_fleet_credential_process()."""
 
