@@ -902,10 +902,24 @@ def record_worker_start_telemetry_event(capabilities: Capabilities) -> None:
     )
 
 
-def record_uncaught_exception_telemetry_event(exception_type: str) -> None:
-    """Calls the telemetry client to record an event signaling an uncaught exception occurred."""
+def record_uncaught_exception_telemetry_event(
+    exception_type: str,
+    *,
+    runtime_kind: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> None:
+    """Calls the telemetry client to record an event signaling an uncaught exception occurred.
+
+    runtime_kind and session_id identify the session runtime the exception escaped
+    from, when it did (see _runtime_attribution.runtime_attribution); None otherwise.
+    """
     _get_deadline_telemetry_client().record_error(
-        event_details={"exception_scope": "uncaught"}, exception_type=exception_type
+        event_details={
+            "exception_scope": "uncaught",
+            "runtime_kind": runtime_kind,
+            "session_id": session_id,
+        },
+        exception_type=exception_type,
     )
 
 

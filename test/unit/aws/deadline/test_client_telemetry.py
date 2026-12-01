@@ -214,7 +214,34 @@ def test_record_uncaught_exception_telemetry_event():
     # THEN
     mock_telemetry_client.record_error.assert_called_with(
         exception_type="<class 'ValueError'>",
-        event_details={"exception_scope": "uncaught"},
+        event_details={"exception_scope": "uncaught", "runtime_kind": None, "session_id": None},
+    )
+
+
+def test_record_uncaught_exception_telemetry_event_with_runtime_attribution():
+    """
+    Tests that the runtime kind and session id of an exception attributed to a
+    session runtime are passed through to the telemetry client's record_error() method.
+    """
+    # GIVEN
+    mock_telemetry_client = MagicMock()
+
+    with patch.object(deadline_mod, "_get_deadline_telemetry_client") as mock_get_telemetry_client:
+        mock_get_telemetry_client.return_value = mock_telemetry_client
+
+        # WHEN
+        record_uncaught_exception_telemetry_event(
+            "<class 'RuntimeError'>", runtime_kind="rust", session_id="session-abc123"
+        )
+
+    # THEN
+    mock_telemetry_client.record_error.assert_called_with(
+        exception_type="<class 'RuntimeError'>",
+        event_details={
+            "exception_scope": "uncaught",
+            "runtime_kind": "rust",
+            "session_id": "session-abc123",
+        },
     )
 
 

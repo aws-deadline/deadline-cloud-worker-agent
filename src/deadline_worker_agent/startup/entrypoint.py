@@ -39,6 +39,7 @@ from ..log_messages import (
 )
 from ..log_sync.cloudwatch import stream_cloudwatch_logs
 from ..log_sync.loggers import ROOT_LOGGER, logger as log_sync_logger
+from .._runtime_attribution import runtime_attribution
 from ..worker import Worker
 from .bootstrap import WorkerBootstrap, bootstrap_worker
 from .host_configuration_script import HostConfigurationScriptRunner
@@ -221,7 +222,12 @@ def entrypoint(cli_args: Optional[list[str]] = None, *, stop: Optional[Event] = 
             raise
         else:
             _logger.critical(e, exc_info=True)
-            record_uncaught_exception_telemetry_event(exception_type=str(type(e)))
+            attribution = runtime_attribution(e)
+            record_uncaught_exception_telemetry_event(
+                exception_type=str(type(e)),
+                runtime_kind=attribution.runtime_kind if attribution else None,
+                session_id=attribution.session_id if attribution else None,
+            )
             sys.exit(1)
     finally:
         _logger.info("🚪 Worker Agent exiting")

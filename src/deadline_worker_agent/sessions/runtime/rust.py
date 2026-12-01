@@ -45,6 +45,7 @@ from deadline_worker_agent.file_system_operations import (
 
 from . import SessionRuntime, SessionRuntimeConfig
 from ._abc import ResolvedSymbolTableError, convert_runtime_crashes
+from ..._session_runtime_kind import SessionRuntimeKind
 
 if TYPE_CHECKING:
     from openjd.sessions import (
@@ -258,12 +259,15 @@ def _parse_resolved_symtab(json_str: str | None) -> Any:
 class RustSessionRuntime(SessionRuntime):
     """SessionRuntime backed by openjd.sessions._v1 (Rust implementation)."""
 
+    kind = SessionRuntimeKind.RUST
+
     _session: OpenJDRustSession
     _user: Optional[SessionUser]
     _supported_extensions: tuple[str, ...]
 
     @convert_runtime_crashes
     def __init__(self, config: SessionRuntimeConfig) -> None:
+        self.session_id = config.session_id
         try:
             revision = _SPEC_REVISIONS[config.spec_revision]
         except KeyError:

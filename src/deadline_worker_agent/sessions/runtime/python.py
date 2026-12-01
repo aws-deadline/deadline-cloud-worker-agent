@@ -11,6 +11,7 @@ from openjd.model import RevisionExtensions, SpecificationRevision
 from openjd.sessions import Session as OpenJDSession
 
 from . import ResolvedSymbolTableError, SessionRuntime, SessionRuntimeConfig
+from ..._session_runtime_kind import SessionRuntimeKind
 
 if TYPE_CHECKING:
     from openjd.expr import SerializedSymbolTable
@@ -110,9 +111,12 @@ def _parse_resolved_symtab(json_str: str | None) -> Optional["SerializedSymbolTa
 class PythonSessionRuntime(SessionRuntime):
     """SessionRuntime backed by openjd.sessions (v0 Python implementation)."""
 
+    kind = SessionRuntimeKind.PYTHON
+
     _session: OpenJDSession
 
     def __init__(self, config: SessionRuntimeConfig) -> None:
+        self.session_id = config.session_id
         self._session = OpenJDSession(
             session_id=config.session_id,
             job_parameter_values=config.job_parameter_values,
