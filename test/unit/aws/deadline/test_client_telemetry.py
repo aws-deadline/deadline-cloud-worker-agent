@@ -14,6 +14,7 @@ from deadline_worker_agent.aws.deadline import (
     record_uncaught_exception_telemetry_event,
     record_runtime_selection_telemetry_event,
     record_runtime_failure_telemetry_event,
+    record_runtime_construction_telemetry_event,
     _get_deadline_telemetry_client,
 )
 from deadline_worker_agent.capabilities import Capabilities
@@ -429,3 +430,64 @@ def test_record_runtime_failure_telemetry_event_swallows_client_exception(caplog
         )
 
     assert "kaboom" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("succeeded", "error_type"),
+    [
+        pytest.param(True, None, id="succeeded"),
+        pytest.param(False, "RuntimeError", id="failed"),
+    ],
+)
+def test_record_runtime_construction_telemetry_event(succeeded: bool, error_type: str | None):
+    """
+    Tests that when record_runtime_construction_telemetry_event() is called, the correct
+    event type and details are passed to the telemetry client's record_event() method.
+    """
+    mock_telemetry_client = MagicMock()
+
+    with patch.object(deadline_mod, "_get_deadline_telemetry_client") as mock_get_telemetry_client:
+        mock_get_telemetry_client.return_value = mock_telemetry_client
+
+        # WHEN
+        record_runtime_construction_telemetry_event(
+            runtime_kind="rust",
+            succeeded=succeeded,
+            error_type=error_type,
+            session_id="session-abc123",
+            queue_id="queue-xyz789",
+            farm_id="farm-abc123",
+            region="us-west-2",
+        )
+
+    # THEN
+    mock_telemetry_client.record_event.assert_called_once_with(
+        event_type="com.amazon.rum.deadline.worker_agent.runtime_construction",
+        event_details={
+            "runtime_kind": "rust",
+            "succeeded": succeeded,
+            "error_type": error_type,
+            "session_id": "session-abc123",
+            "queue_id": "queue-xyz789",
+            "farm_id": "farm-abc123",
+            "region": "us-west-2",
+        },
+    )
+
+
+def test_record_runtime_construction_telemetry_event_swallows_client_exception(caplog):
+    """The helper must not propagate exceptions from the telemetry client getter."""
+    with patch.object(
+        deadline_mod, "_get_deadline_telemetry_client", side_effect=RuntimeError("bang")
+    ):
+        record_runtime_construction_telemetry_event(
+            runtime_kind="rust",
+            succeeded=False,
+            error_type="RuntimeError",
+            session_id="session-003",
+            queue_id="queue-003",
+            farm_id="farm-003",
+            region="us-west-2",
+        )
+
+    assert "bang" in caplog.text

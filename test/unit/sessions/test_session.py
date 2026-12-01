@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import RLock
 from types import TracebackType
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -46,6 +46,7 @@ from deadline_worker_agent.api_models import (
 )
 from deadline_worker_agent.sessions import Session
 from deadline_worker_agent.sessions.runtime import SessionRuntime
+from deadline_worker_agent.sessions.runtime._abc import SessionRuntimeCrashError
 from deadline_worker_agent._session_runtime_kind import SessionRuntimeKind
 import deadline_worker_agent.sessions.session as session_mod
 from deadline_worker_agent.sessions.session import (
@@ -558,6 +559,115 @@ class TestSessionRuntimeKind:
 
         mock_create_runtime.assert_called_once()
         assert mock_create_runtime.call_args[0][0] == SessionRuntimeKind.PYTHON
+
+
+class TestSessionRuntimeConstructionTelemetry:
+    """Tests that Session emits one runtime_construction telemetry event per construction."""
+
+    @pytest.fixture
+    def mock_record_construction(self) -> Generator[MagicMock, None, None]:
+        with patch.object(session_mod, "record_runtime_construction_telemetry_event") as mock:
+            yield mock
+
+    @pytest.fixture
+    def construct_session(
+        self,
+        asset_sync: MagicMock,
+        job_details: "JobDetails",
+        os_user: "SessionUser | None",
+        queue_id: str,
+        session_action_queue: MagicMock,
+        action_update_callback: MagicMock,
+        action_update_lock: MagicMock,
+        session_root_dir: Path,
+    ) -> Callable[[], Session]:
+        def _construct() -> Session:
+            return Session(
+                id="session-construction",
+                asset_sync=asset_sync,
+                env=None,
+                job_details=job_details,
+                os_user=os_user,
+                queue=session_action_queue,
+                queue_id=queue_id,
+                job_id="job-1234",
+                action_update_callback=action_update_callback,
+                action_update_lock=action_update_lock,
+                session_root_dir=session_root_dir,
+                session_runtime_kind=SessionRuntimeKind.RUST,
+                farm_id="farm-1234",
+                region="us-west-2",
+            )
+
+        return _construct
+
+    def test_successful_construction_is_recorded(
+        self,
+        mock_create_runtime: MagicMock,
+        mock_record_construction: MagicMock,
+        construct_session: Callable[[], Session],
+        queue_id: str,
+    ) -> None:
+        """A runtime that constructs records succeeded=True with no error type."""
+        construct_session()
+
+        mock_record_construction.assert_called_once_with(
+            runtime_kind="rust",
+            succeeded=True,
+            error_type=None,
+            session_id="session-construction",
+            queue_id=queue_id,
+            farm_id="farm-1234",
+            region="us-west-2",
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(RuntimeError("native session rejected the job"), id="runtime_error"),
+            pytest.param(NotImplementedError("adapter unavailable"), id="not_implemented"),
+            pytest.param(SessionRuntimeCrashError("session runtime crashed"), id="crash"),
+        ],
+    )
+    def test_failed_construction_is_recorded_and_reraised(
+        self,
+        error: Exception,
+        mock_create_runtime: MagicMock,
+        mock_record_construction: MagicMock,
+        construct_session: Callable[[], Session],
+        queue_id: str,
+    ) -> None:
+        """A runtime that fails to construct records succeeded=False with the error's
+        type name, and the error still propagates to the caller."""
+        mock_create_runtime.side_effect = error
+
+        with pytest.raises(type(error)) as exc_info:
+            construct_session()
+
+        assert exc_info.value is error
+        mock_record_construction.assert_called_once_with(
+            runtime_kind="rust",
+            succeeded=False,
+            error_type=type(error).__name__,
+            session_id="session-construction",
+            queue_id=queue_id,
+            farm_id="farm-1234",
+            region="us-west-2",
+        )
+
+    def test_base_exception_is_not_recorded(
+        self,
+        mock_create_runtime: MagicMock,
+        mock_record_construction: MagicMock,
+        construct_session: Callable[[], Session],
+    ) -> None:
+        """Interpreter control flow (KeyboardInterrupt) is not a construction outcome."""
+        mock_create_runtime.side_effect = KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            construct_session()
+
+        mock_record_construction.assert_not_called()
 
 
 class TestSessionOuterRun:
