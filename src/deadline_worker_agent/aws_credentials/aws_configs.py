@@ -92,22 +92,15 @@ def write_credential_process_script(*, script_path: Path, credentials_file_path:
             subprocess.list2cmdline(["type", str(credentials_file_path)])
         )
 
-    mode = stat.S_IRWXU
-    descriptor = os.open(
-        path=str(script_path),
-        flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-        mode=mode,
-    )
-    with open(descriptor, mode="w", encoding="utf-8") as f:
-        if os.name == "posix":
-            # The mode passed to os.open() doesn't apply when the file already exists.
-            os.chmod(descriptor, mode=mode)
-        else:
-            set_permissions(
-                file_path=script_path,
-                agent_user_permission=FileSystemPermissionEnum.FULL_CONTROL,
-            )
-        f.write(script)
+    # The script holds only a file path, so it's fine to restrict permissions after writing it.
+    script_path.write_text(script, encoding="utf-8")
+    if os.name == "posix":
+        script_path.chmod(stat.S_IRWXU)
+    else:
+        set_permissions(
+            file_path=script_path,
+            agent_user_permission=FileSystemPermissionEnum.FULL_CONTROL,
+        )
 
     _logger.info(
         FilesystemLogEvent(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -23,6 +24,9 @@ from ..log_messages import (
 )
 
 _logger = logging.getLogger(__name__)
+
+_CACHE_WRITE_ATTEMPTS = 5
+_CACHE_WRITE_RETRY_DELAY_SECONDS = 0.2
 
 
 class WorkerBoto3Session(BaseBoto3Session):
@@ -141,21 +145,6 @@ class WorkerBoto3Session(BaseBoto3Session):
 
         assert temporary_creds is not None  # For type checker
         credentials_object.set_credentials(temporary_creds.to_deadline())
-        try:
-            temporary_creds.cache(cache=self._file_cache, cache_key=self._creds_filename)
-        except OSError as e:
-            # Other processes read the cached file through the host configuration script's
-            # credential process. On Windows, a reader holding the file open can make the
-            # replace fail. The new credentials are already in memory, so log and carry on
-            # rather than stopping the refresh schedule; the next refresh rewrites the file.
-            _logger.warning(
-                FilesystemLogEvent(
-                    op=FilesystemLogEventOp.WRITE,
-                    filepath=str(self.credentials_file_path),
-                    message=f"Failed to cache Worker AWS Credentials: {e}",
-                )
-            )
-            return
 
         _logger.info(
             AwsCredentialsLogEvent(
@@ -165,10 +154,41 @@ class WorkerBoto3Session(BaseBoto3Session):
                 expiry=str(temporary_creds.expiry_time),
             )
         )
-        _logger.info(
-            FilesystemLogEvent(
-                op=FilesystemLogEventOp.WRITE,
-                filepath=str(self.credentials_file_path),
-                message="Worker AWS Credentials cached.",
+        self._cache_credentials(temporary_creds)
+
+    def _cache_credentials(self, temporary_creds: TemporaryCredentials) -> None:
+        """Writes the credentials to the cache file, retrying briefly if the write fails.
+
+        Other processes read the cache file through the host configuration script's credential
+        process. botocore versions that replace the file atomically fail the write on Windows
+        while a reader holds it open; readers hold it only briefly, so a short retry gets the new
+        credentials to them before the old ones expire. (Older botocore versions rewrite the file
+        in place instead, so a reader can rarely see a partial file and must retry.) If every
+        attempt fails, log rather than raise: the new credentials are already in memory, and
+        raising would stop the refresh schedule.
+        """
+        for attempt in range(1, _CACHE_WRITE_ATTEMPTS + 1):
+            try:
+                temporary_creds.cache(cache=self._file_cache, cache_key=self._creds_filename)
+            except OSError as e:
+                if attempt < _CACHE_WRITE_ATTEMPTS:
+                    time.sleep(_CACHE_WRITE_RETRY_DELAY_SECONDS * attempt)
+                    continue
+                _logger.warning(
+                    FilesystemLogEvent(
+                        op=FilesystemLogEventOp.WRITE,
+                        filepath=str(self.credentials_file_path),
+                        message=(
+                            f"Failed to cache Worker AWS Credentials after {attempt} attempts: {e}"
+                        ),
+                    )
+                )
+                return
+            _logger.info(
+                FilesystemLogEvent(
+                    op=FilesystemLogEventOp.WRITE,
+                    filepath=str(self.credentials_file_path),
+                    message="Worker AWS Credentials cached.",
+                )
             )
-        )
+            return

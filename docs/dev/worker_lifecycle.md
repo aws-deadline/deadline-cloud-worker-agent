@@ -58,6 +58,10 @@ reauthenticates:
 aws configure set credential_process "$DEADLINE_FLEET_ROLE_CREDENTIAL_PROCESS" --profile deadline-fleet
 ```
 
+Processes the script starts inherit the `AWS_*` snapshot, which AWS SDKs use ahead of
+`AWS_PROFILE`. Select the profile explicitly (for example with the mount helper's `awsprofile`
+option), or unset the `AWS_*` variables for the process.
+
 If the agent can't write the script, it logs a warning and doesn't set the variable.
 
 The diagram below illustrates the startup phase as a flow chart:
