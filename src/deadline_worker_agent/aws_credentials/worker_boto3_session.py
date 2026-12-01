@@ -168,9 +168,13 @@ class WorkerBoto3Session(BaseBoto3Session):
         raising would stop the refresh schedule.
         """
         for attempt in range(1, _CACHE_WRITE_ATTEMPTS + 1):
+            temp_files_before = self._cache_temp_files()
             try:
                 temporary_creds.cache(cache=self._file_cache, cache_key=self._creds_filename)
             except OSError as e:
+                # botocore writes a temporary file and then replaces the cache file with it. When
+                # the replace fails, the temporary file, which holds the new credentials, stays.
+                self._remove_cache_temp_files(keep=temp_files_before)
                 if attempt < _CACHE_WRITE_ATTEMPTS:
                     time.sleep(_CACHE_WRITE_RETRY_DELAY_SECONDS * attempt)
                     continue
@@ -192,3 +196,25 @@ class WorkerBoto3Session(BaseBoto3Session):
                 )
             )
             return
+
+    def _cache_temp_files(self) -> set[Path]:
+        """Returns the temporary files that botocore's JSONFileCache has left in the cache
+        directory."""
+        try:
+            return set(Path(self._worker_credentials_dir).glob("*.tmp"))
+        except OSError:
+            return set()
+
+    def _remove_cache_temp_files(self, *, keep: set[Path]) -> None:
+        """Removes temporary files in the cache directory, except those in keep."""
+        for temp_file in self._cache_temp_files() - keep:
+            try:
+                temp_file.unlink()
+            except OSError as e:
+                _logger.warning(
+                    FilesystemLogEvent(
+                        op=FilesystemLogEventOp.DELETE,
+                        filepath=str(temp_file),
+                        message=f"Failed to remove a temporary Worker AWS Credentials file: {e}",
+                    )
+                )

@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 from pathlib import Path
-from typing import Optional, Generator
+from typing import Any, Optional, Generator
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone, timedelta
 
@@ -684,3 +684,32 @@ class TestRefreshCredentialsCacheWriteRetry:
         mock_creds_object.set_credentials.assert_called_once_with(
             mock_temporary_credentials.to_deadline.return_value
         )
+
+    def test_removes_temporary_files_that_failed_writes_leave(
+        self,
+        session_and_mocks: tuple[WorkerBoto3Session, MagicMock, MagicMock, MagicMock],
+        tmp_path: Path,
+    ) -> None:
+        # GIVEN botocore leaves its temporary file behind when replacing the cache file fails,
+        # and the directory already holds a temporary file that this refresh didn't create
+        session, _, mock_temporary_credentials, _ = session_and_mocks
+        session._worker_credentials_dir = tmp_path
+        existing_temp_file = tmp_path / "existing.tmp"
+        existing_temp_file.write_text("{}")
+        written_temp_files: list[Path] = []
+
+        def failing_cache(**kwargs: Any) -> None:
+            temp_file = tmp_path / f"attempt{len(written_temp_files)}.tmp"
+            temp_file.write_text("{}")
+            written_temp_files.append(temp_file)
+            raise PermissionError("file in use")
+
+        mock_temporary_credentials.cache.side_effect = failing_cache
+
+        # WHEN
+        session.refresh_credentials()
+
+        # THEN each attempt's temporary file is removed, and the existing one is kept
+        assert len(written_temp_files) == worker_boto3_session_mod._CACHE_WRITE_ATTEMPTS
+        assert not any(temp_file.exists() for temp_file in written_temp_files)
+        assert existing_temp_file.exists()
