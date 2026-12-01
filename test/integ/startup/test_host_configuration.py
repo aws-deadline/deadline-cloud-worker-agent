@@ -59,6 +59,12 @@ def config_file_mock() -> Generator[MagicMock, None, None]:
         yield mock_config_file_load
 
 
+FLEET_CREDENTIALS_JSON = (
+    '{"Version": 1, "AccessKeyId": "fleet_access_key_id", "SecretAccessKey": "fleet_secret",'
+    ' "SessionToken": "fleet_token", "Expiration": "2099-01-01T00:00:00Z"}'
+)
+
+
 def _config(
     tmp_dir: Path,
 ) -> Configuration:
@@ -150,6 +156,9 @@ class TestHostConfigurationScriptRunner:
         """Create a Host Configuration Script Runner"""
 
         configuration = _config(tmp)
+        configuration.worker_credentials_dir.mkdir(parents=True, exist_ok=True)
+        credentials_file_path = configuration.worker_credentials_dir / "worker-credentials.json"
+        credentials_file_path.write_text(FLEET_CREDENTIALS_JSON)
 
         mock_boto = MagicMock()
         mock_boto.get_credentials.return_value = Credentials(
@@ -157,6 +166,7 @@ class TestHostConfigurationScriptRunner:
             secret_key="secret_access_key",
             token="session_token",
         )
+        mock_boto.credentials_file_path = credentials_file_path
 
         runner = HostConfigurationScriptRunner(
             logger=build_logger(queue_handler),
@@ -217,9 +227,19 @@ class TestHostConfigurationScriptRunner:
                     "AWS_ACCESS_KEY_ID=access_key_id",
                     "AWS_SECRET_ACCESS_KEY=secret_access_key",
                     "AWS_SESSION_TOKEN=session_token",
+                    "DEADLINE_FLEET_CREDENTIAL_PROCESS=",
+                    "get_fleet_aws_credentials.",
                 ],
                 TestOS.LINUX,
                 id="Environment Variables are set test case",
+            ),
+            pytest.param(
+                '"$DEADLINE_FLEET_CREDENTIAL_PROCESS"\nexit 0',
+                300,
+                True,
+                ['"AccessKeyId": "fleet_access_key_id"'],
+                TestOS.LINUX,
+                id="Fleet credential process prints the cached Fleet Role credentials",
             ),
             pytest.param(
                 """echo Hello
@@ -261,9 +281,19 @@ Get-ChildItem env: | ForEach-Object { "$($_.Name)=$($_.Value)" }
                     "AWS_ACCESS_KEY_ID=access_key_id",
                     "AWS_SECRET_ACCESS_KEY=secret_access_key",
                     "AWS_SESSION_TOKEN=session_token",
+                    "DEADLINE_FLEET_CREDENTIAL_PROCESS=",
+                    "get_fleet_aws_credentials.",
                 ],
                 TestOS.WIN32,
                 id="Environment Variables are set test case",
+            ),
+            pytest.param(
+                "& $env:DEADLINE_FLEET_CREDENTIAL_PROCESS\nexit 0",
+                300,
+                True,
+                ['"AccessKeyId": "fleet_access_key_id"'],
+                TestOS.WIN32,
+                id="Fleet credential process prints the cached Fleet Role credentials windows",
             ),
         ),
     )
@@ -305,6 +335,39 @@ Get-ChildItem env: | ForEach-Object { "$($_.Name)=$($_.Value)" }
 
         for log in expected_logs:
             assert any(log in m for m in messages)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Uses a POSIX shell script")
+    def test_fleet_credential_process_not_set_when_script_cannot_be_written(
+        self,
+        message_queue: SimpleQueue,
+        queue_handler: QueueHandler,
+        tmp_path: Path,
+    ):
+        """The host configuration script still runs, without the variable, if the agent can't
+        write the credential process script."""
+
+        # GIVEN
+        with patch(
+            "deadline_worker_agent.startup.host_configuration_script.write_credential_process_script",
+            side_effect=PermissionError("denied"),
+        ):
+            runner = self._create_host_configuration_script_runner(
+                script='echo "fleet=${DEADLINE_FLEET_CREDENTIAL_PROCESS:-unset}"\nexit 0',
+                timeout=300,
+                tmp=tmp_path,
+                queue_handler=queue_handler,
+            )
+
+        # WHEN
+        exit_code = runner.run()
+
+        # THEN
+        assert exit_code == 0
+        messages = collect_queue_messages(message_queue)
+        assert any("fleet=unset" in m for m in messages)
+        assert any(
+            "Could not write the Fleet Role credential process script" in m for m in messages
+        )
 
     def test_script_output_is_typed(
         self,

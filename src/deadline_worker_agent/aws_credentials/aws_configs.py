@@ -9,12 +9,15 @@ from shutil import chown
 from typing import Optional
 import logging
 import os
+import shlex
 import stat
+import subprocess
 
 from openjd.sessions import PosixSessionUser, SessionUser
 
 from ..file_system_operations import (
     FileSystemPermissionEnum,
+    set_permissions,
     touch_file,
 )
 from ..log_messages import FilesystemLogEvent, FilesystemLogEventOp
@@ -22,6 +25,8 @@ from ..log_messages import FilesystemLogEvent, FilesystemLogEventOp
 __all__ = [
     "AWSConfig",
     "AWSCredentials",
+    "credential_process_script_name",
+    "write_credential_process_script",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -60,6 +65,57 @@ def _setup_file(*, file_path: Path, owner: SessionUser | None = None) -> None:
                 user_permission=FileSystemPermissionEnum.READ,
                 agent_user_permission=FileSystemPermissionEnum.FULL_CONTROL,
             )
+
+
+def credential_process_script_name(stem: str) -> str:
+    """Returns the file name for a credential process script, with the platform's extension."""
+    return f"{stem}.sh" if os.name == "posix" else f"{stem}.cmd"
+
+
+def write_credential_process_script(*, script_path: Path, credentials_file_path: Path) -> None:
+    """
+    Writes a script that prints the credentials in credentials_file_path to stdout, in the format
+    that an AWS profile's credential_process setting expects. Only the agent user (and, on POSIX,
+    root) can read or run the script.
+
+    Args:
+        script_path (Path): Where to write the script.
+        credentials_file_path (Path): A JSON file in credential_process format that the agent
+            keeps up to date.
+    """
+    if os.name == "posix":
+        script = "#!/bin/bash\nset -eu\n{0}\n".format(
+            " ".join(shlex.quote(arg) for arg in ["cat", str(credentials_file_path)])
+        )
+    else:
+        script = "@echo off\n{0}\n".format(
+            subprocess.list2cmdline(["type", str(credentials_file_path)])
+        )
+
+    mode = stat.S_IRWXU
+    descriptor = os.open(
+        path=str(script_path),
+        flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        mode=mode,
+    )
+    with open(descriptor, mode="w", encoding="utf-8") as f:
+        if os.name == "posix":
+            # The mode passed to os.open() doesn't apply when the file already exists.
+            os.chmod(descriptor, mode=mode)
+        else:
+            set_permissions(
+                file_path=script_path,
+                agent_user_permission=FileSystemPermissionEnum.FULL_CONTROL,
+            )
+        f.write(script)
+
+    _logger.info(
+        FilesystemLogEvent(
+            op=FilesystemLogEventOp.WRITE,
+            filepath=str(script_path),
+            message="Credential Process script.",
+        )
+    )
 
 
 class _AWSConfigBase(ABC):

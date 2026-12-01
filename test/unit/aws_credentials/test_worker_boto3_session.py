@@ -1,10 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
+from pathlib import Path
 from typing import Optional, Generator
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone, timedelta
 
 import pytest
+from botocore.utils import JSONFileCache
 
 from deadline_worker_agent.aws.deadline import DeadlineRequestUnrecoverableError
 import deadline_worker_agent.aws_credentials.worker_boto3_session as worker_boto3_session_mod
@@ -577,3 +579,69 @@ class TestRefreshCredentials:
             assert assume_role_mock.call_count == 2
             # Credentials were never updated since both attempts failed.
             mock_creds_object.set_credentials.assert_not_called()
+
+
+class TestCredentialsFilePath:
+    def test_matches_where_credentials_are_cached(
+        self,
+        bootstrap_session: MagicMock,
+        config: Configuration,
+        worker_id: str,
+        tmp_path: Path,
+    ) -> None:
+        # GIVEN
+        with (
+            patch.object(config, "worker_credentials_dir", new=tmp_path),
+            patch.object(WorkerBoto3Session, "get_credentials", MagicMock()) as mock_get_creds,
+        ):
+            mock_get_creds.return_value.are_expired.return_value = False
+            session = WorkerBoto3Session(
+                bootstrap_session=bootstrap_session, config=config, worker_id=worker_id
+            )
+
+            # WHEN the cache that refresh_credentials() uses writes an entry
+            JSONFileCache(working_dir=tmp_path)[worker_id] = {"Version": 1}
+
+        # THEN
+        assert session.credentials_file_path == tmp_path / f"{worker_id}.json"
+        assert session.credentials_file_path.is_file()
+
+
+class TestRefreshCredentialsCacheWriteFailure:
+    def test_keeps_new_credentials_when_cache_write_fails(
+        self,
+        bootstrap_session: MagicMock,
+        config: Configuration,
+        worker_id: str,
+        file_cache_cls_mock: MagicMock,
+        temporary_credentials_cls_mock: MagicMock,
+    ) -> None:
+        # GIVEN
+        with (
+            patch.object(WorkerBoto3Session, "get_credentials", MagicMock()) as mock_get_creds,
+            patch.object(WorkerBoto3Session, "client", MagicMock()),
+            patch.object(
+                worker_boto3_session_mod, "assume_fleet_role_for_worker"
+            ) as assume_role_mock,
+        ):
+            mock_creds_object = MagicMock()
+            mock_creds_object.are_expired.return_value = False
+            mock_get_creds.return_value = mock_creds_object
+            temporary_credentials_cls_mock.from_cache.return_value = None
+            assume_role_mock.return_value = SAMPLE_ASSUME_ROLE_RESPONSE
+            mock_temporary_credentials = MagicMock()
+            mock_temporary_credentials.cache.side_effect = PermissionError("file in use")
+            temporary_credentials_cls_mock.from_deadline_assume_role_response.return_value = (
+                mock_temporary_credentials
+            )
+            session = WorkerBoto3Session(
+                bootstrap_session=bootstrap_session, config=config, worker_id=worker_id
+            )
+
+            # WHEN
+            session.refresh_credentials()
+
+            # THEN no exception escapes, and the session uses the new credentials
+            mock_creds_object.set_credentials.assert_called_once_with(
+                mock_temporary_credentials.to_deadline.return_value
+            )

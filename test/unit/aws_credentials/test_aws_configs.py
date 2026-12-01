@@ -16,6 +16,8 @@ from openjd.sessions import PosixSessionUser, WindowsSessionUser, SessionUser
 from deadline_worker_agent.file_system_operations import FileSystemPermissionEnum
 from deadline_worker_agent.log_messages import FilesystemLogEvent, FilesystemLogEventOp
 import os
+import stat
+import subprocess
 
 
 @pytest.fixture
@@ -466,3 +468,71 @@ class TestAWSCredentials(AWSConfigTestBase):
         parent_dir: PropertyMock,
     ) -> str:
         return parent_dir.__truediv__.return_value
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Runs the generated bash script")
+class TestWriteCredentialProcessScript:
+    def test_writes_script_that_prints_credentials(self, tmp_path: Path) -> None:
+        # GIVEN
+        credentials_file_path = tmp_path / "worker-1234.json"
+        credentials_file_path.write_text('{"Version": 1}')
+        script_path = tmp_path / aws_configs_mod.credential_process_script_name("get_creds")
+
+        # WHEN
+        aws_configs_mod.write_credential_process_script(
+            script_path=script_path, credentials_file_path=credentials_file_path
+        )
+
+        # THEN
+        assert script_path.name == "get_creds.sh"
+        assert stat.S_IMODE(script_path.stat().st_mode) == stat.S_IRWXU
+        result = subprocess.run([str(script_path)], capture_output=True, text=True, check=True)
+        assert result.stdout == '{"Version": 1}'
+
+    def test_reads_credentials_at_run_time(self, tmp_path: Path) -> None:
+        # GIVEN
+        credentials_file_path = tmp_path / "worker-1234.json"
+        credentials_file_path.write_text('{"Version": 1, "AccessKeyId": "old"}')
+        script_path = tmp_path / "get_creds.sh"
+        aws_configs_mod.write_credential_process_script(
+            script_path=script_path, credentials_file_path=credentials_file_path
+        )
+
+        # WHEN the agent refreshes the cached credentials
+        credentials_file_path.write_text('{"Version": 1, "AccessKeyId": "new"}')
+
+        # THEN
+        result = subprocess.run([str(script_path)], capture_output=True, text=True, check=True)
+        assert '"new"' in result.stdout
+
+    def test_tightens_permissions_of_existing_file(self, tmp_path: Path) -> None:
+        # GIVEN
+        script_path = tmp_path / "get_creds.sh"
+        script_path.write_text("stale")
+        script_path.chmod(0o755)
+
+        # WHEN
+        aws_configs_mod.write_credential_process_script(
+            script_path=script_path, credentials_file_path=tmp_path / "creds.json"
+        )
+
+        # THEN
+        assert stat.S_IMODE(script_path.stat().st_mode) == stat.S_IRWXU
+        assert "stale" not in script_path.read_text()
+
+    def test_quotes_credentials_path(self, tmp_path: Path) -> None:
+        # GIVEN a path with a space
+        credentials_dir = tmp_path / "dir with space"
+        credentials_dir.mkdir()
+        credentials_file_path = credentials_dir / "creds.json"
+        credentials_file_path.write_text("{}")
+        script_path = tmp_path / "get_creds.sh"
+
+        # WHEN
+        aws_configs_mod.write_credential_process_script(
+            script_path=script_path, credentials_file_path=credentials_file_path
+        )
+
+        # THEN
+        result = subprocess.run([str(script_path)], capture_output=True, text=True, check=True)
+        assert result.stdout == "{}"

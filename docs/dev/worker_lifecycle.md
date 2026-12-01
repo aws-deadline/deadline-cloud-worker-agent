@@ -45,6 +45,21 @@ is ready to accept sessions. The startup phase consists of:
 *   ensuring the worker is in the `STARTED` status
 *   execute Host Configuration scripts with elevated priviledge as root (Linux) or Administrator (Windows)
 
+The Host Configuration script receives the farm, fleet, and worker IDs and a snapshot of the
+Fleet Role AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) in
+its environment. That snapshot expires, so the agent also sets `DEADLINE_FLEET_CREDENTIAL_PROCESS`
+to the path of a script that prints the Fleet Role credentials the agent caches and refreshes, in
+the format that an AWS profile's `credential_process` setting expects. Only the agent user (and
+root on Linux) can run it. A Host Configuration script can register it
+in a profile for long-lived processes that it starts, such as a file system mount helper that
+reauthenticates:
+
+```bash
+aws configure set credential_process "$DEADLINE_FLEET_CREDENTIAL_PROCESS" --profile deadline-fleet
+```
+
+If the agent can't write the script, it logs a warning and doesn't set the variable.
+
 The diagram below illustrates the startup phase as a flow chart:
 
 ```mermaid

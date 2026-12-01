@@ -24,10 +24,16 @@ from openjd.model.v2023_09 import (
     EmbeddedFileTypes as EmbeddedFileTypes_2023_09,
 )
 from openjd.model.v2023_09 import DataString as DataString_2023_09
+from ..aws_credentials.aws_configs import (
+    credential_process_script_name,
+    write_credential_process_script,
+)
 from ..aws_credentials.worker_boto3_session import WorkerBoto3Session
 from openjd.sessions._types import ActionState
 from openjd.sessions._logging import LoggerAdapter
 from ..log_messages import (
+    AwsCredentialsLogEvent,
+    AwsCredentialsLogEventOp,
     WorkerHostConfigurationLogEvent,
     WorkerHostConfigurationOutputLogEvent,
     WorkerHostConfigurationStatus,
@@ -200,6 +206,13 @@ class _HostConfigTimer:
                 break
 
 
+FLEET_CREDENTIAL_PROCESS_ENV_VAR = "DEADLINE_FLEET_CREDENTIAL_PROCESS"
+"""Environment variable that gives the host configuration script the path to a credential process
+for the Fleet Role. See HostConfigurationScriptRunner._install_fleet_credential_process()."""
+
+_FLEET_CREDENTIAL_PROCESS_SCRIPT_STEM = "get_fleet_aws_credentials"
+
+
 class HostConfigurationScriptRunner(ScriptRunnerBase):
     """Host Configuration Script Runner. Borrows from OpenJD Script Runner Base, similar to Session Actions"""
 
@@ -255,6 +268,10 @@ class HostConfigurationScriptRunner(ScriptRunnerBase):
         self._action_event = Event()
         self._action_state: Optional[ActionState] = None
 
+        self._fleet_credential_process_path: Optional[Path] = None
+        if self._host_configuration_script is not None:
+            self._fleet_credential_process_path = self._install_fleet_credential_process()
+
         # Super init is after setting members for computing env vars.
         super().__init__(
             logger=self._logger_adapter,
@@ -265,6 +282,40 @@ class HostConfigurationScriptRunner(ScriptRunnerBase):
             callback=self._action_callback,
         )
         self._print_section_banner = False
+
+    def _install_fleet_credential_process(self) -> Optional[Path]:
+        """
+        Writes a credential process script for the Fleet Role and returns its path, or None if it
+        can't be written.
+
+        The AWS_* credentials given to the host configuration script are a snapshot that expires.
+        Long-lived processes that the script starts as root, such as a file system mount helper
+        that reauthenticates, can instead use an AWS profile whose credential_process is this
+        script. It prints the Fleet Role credentials that the agent caches and refreshes, so the
+        profile stays valid for the life of the worker.
+        """
+        script_path = self._configuration.worker_credentials_dir / credential_process_script_name(
+            _FLEET_CREDENTIAL_PROCESS_SCRIPT_STEM
+        )
+        try:
+            write_credential_process_script(
+                script_path=script_path,
+                credentials_file_path=self._worker_boto3_session.credentials_file_path,
+            )
+        except Exception as e:
+            # Includes OSError and, on Windows, pywin32 errors from setting the file's ACL.
+            self._log.warning(
+                AwsCredentialsLogEvent(
+                    op=AwsCredentialsLogEventOp.INSTALL,
+                    resource=self._worker_id,
+                    message=(
+                        "Could not write the Fleet Role credential process script. "
+                        f"{FLEET_CREDENTIAL_PROCESS_ENV_VAR} will not be set: {e}"
+                    ),
+                )
+            )
+            return None
+        return script_path
 
     def _script_file_name(self) -> str:
         return "host_configuration.ps1" if sys.platform == "win32" else "host_configuration.sh"
@@ -388,6 +439,8 @@ class HostConfigurationScriptRunner(ScriptRunnerBase):
             "AWS_SECRET_ACCESS_KEY": credentials.secret_key,
             "AWS_SESSION_TOKEN": credentials.token,
         }
+        if self._fleet_credential_process_path is not None:
+            env[FLEET_CREDENTIAL_PROCESS_ENV_VAR] = str(self._fleet_credential_process_path)
         return env
 
     def _action_callback(self, state: ActionState) -> None:

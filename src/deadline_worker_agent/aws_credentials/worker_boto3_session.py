@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, cast
 
 from botocore.utils import JSONFileCache
@@ -44,6 +45,7 @@ class WorkerBoto3Session(BaseBoto3Session):
         self._bootstrap_session = bootstrap_session
         self._file_cache = JSONFileCache(working_dir=config.worker_credentials_dir)
         self._creds_filename = f"{worker_id}"  # note: .json extension added by JSONFileCache
+        self._worker_credentials_dir = config.worker_credentials_dir
 
         self._farm_id = config.farm_id
         self._fleet_id = config.fleet_id
@@ -61,6 +63,12 @@ class WorkerBoto3Session(BaseBoto3Session):
         if credentials_object.are_expired():
             # May raise an exception
             self.refresh_credentials()
+
+    @property
+    def credentials_file_path(self) -> Path:
+        """The file where the Fleet Role AWS Credentials are cached, in the JSON format that an
+        AWS profile's credential_process setting expects. Each refresh rewrites it."""
+        return Path(self._worker_credentials_dir) / f"{self._creds_filename}.json"
 
     def refresh_credentials(self) -> None:
         """Attempt a refresh of the AWS Credentials stored in this Session by
@@ -132,8 +140,22 @@ class WorkerBoto3Session(BaseBoto3Session):
             raise DeadlineRequestUnrecoverableError(e)
 
         assert temporary_creds is not None  # For type checker
-        temporary_creds.cache(cache=self._file_cache, cache_key=self._creds_filename)
         credentials_object.set_credentials(temporary_creds.to_deadline())
+        try:
+            temporary_creds.cache(cache=self._file_cache, cache_key=self._creds_filename)
+        except OSError as e:
+            # Other processes read the cached file through the host configuration script's
+            # credential process. On Windows, a reader holding the file open can make the
+            # replace fail. The new credentials are already in memory, so log and carry on
+            # rather than stopping the refresh schedule; the next refresh rewrites the file.
+            _logger.warning(
+                FilesystemLogEvent(
+                    op=FilesystemLogEventOp.WRITE,
+                    filepath=str(self.credentials_file_path),
+                    message=f"Failed to cache Worker AWS Credentials: {e}",
+                )
+            )
+            return
 
         _logger.info(
             AwsCredentialsLogEvent(
@@ -146,7 +168,7 @@ class WorkerBoto3Session(BaseBoto3Session):
         _logger.info(
             FilesystemLogEvent(
                 op=FilesystemLogEventOp.WRITE,
-                filepath=str(self._file_cache._convert_cache_key(self._creds_filename)),
+                filepath=str(self.credentials_file_path),
                 message="Worker AWS Credentials cached.",
             )
         )
