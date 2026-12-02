@@ -71,6 +71,10 @@ class TestAwsCredentialRefresherInit:
             # Note: advisory is 15 minutes by default
             pytest.param(timedelta(minutes=20), 5 * 60, id="outside advisory period"),
             pytest.param(timedelta(minutes=5), 60, id="inside advisory period"),
+            pytest.param(timedelta(seconds=61), 60, id="just over one minute remaining"),
+            pytest.param(timedelta(minutes=1), 0, id="one minute remaining"),
+            pytest.param(timedelta(seconds=28), 0, id="expires before the next retry"),
+            pytest.param(timedelta(seconds=-5), 0, id="already expired"),
         ],
     )
     def test_set_timer(self, time_remaining: timedelta, expected_refresh_seconds: int) -> None:

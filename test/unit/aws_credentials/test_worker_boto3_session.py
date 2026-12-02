@@ -145,6 +145,7 @@ class TestInit:
         ):
             mock_creds_object = MagicMock()
             mock_creds_object.are_expired.return_value = False
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_get_creds.return_value = mock_creds_object
 
             # WHEN
@@ -158,6 +159,144 @@ class TestInit:
             )
             file_cache_cls_mock.assert_called_once_with(working_dir=config.worker_credentials_dir)
             mock_refresh.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "time_remaining, expect_refresh",
+        [
+            pytest.param(timedelta(seconds=28), True, id="expires in under a minute"),
+            pytest.param(timedelta(minutes=5), True, id="expires in five minutes"),
+            pytest.param(timedelta(minutes=10) - timedelta(seconds=5), True, id="just under ten"),
+            pytest.param(timedelta(minutes=10) + timedelta(seconds=5), False, id="just over ten"),
+            pytest.param(timedelta(minutes=14), False, id="inside advisory window"),
+        ],
+    )
+    def test_refreshes_cached_credentials_near_expiry(
+        self,
+        time_remaining: timedelta,
+        expect_refresh: bool,
+        bootstrap_session: MagicMock,
+        config: Configuration,
+        worker_id: str,
+        file_cache_cls_mock: MagicMock,
+        temporary_credentials_cls_mock: MagicMock,
+    ) -> None:
+        # GIVEN
+        cached = dict(SAMPLE_DEADLINE_CREDENTIALS)
+        cached["expiration"] = datetime.now(timezone.utc) + time_remaining
+        temporary_credentials_cls_mock.from_cache.return_value.to_deadline.return_value = cached
+
+        with patch.object(WorkerBoto3Session, "refresh_credentials") as mock_refresh:
+            # WHEN
+            WorkerBoto3Session(
+                bootstrap_session=bootstrap_session, config=config, worker_id=worker_id
+            )
+
+        # THEN
+        assert mock_refresh.called == expect_refresh
+
+    def test_keeps_valid_cached_credentials_when_refresh_fails(
+        self,
+        bootstrap_session: MagicMock,
+        config: Configuration,
+        worker_id: str,
+        file_cache_cls_mock: MagicMock,
+        temporary_credentials_cls_mock: MagicMock,
+    ) -> None:
+        # GIVEN
+        cached = dict(SAMPLE_DEADLINE_CREDENTIALS)
+        cached["expiration"] = datetime.now(timezone.utc) + timedelta(minutes=5)
+        temporary_credentials_cls_mock.from_cache.return_value.to_deadline.return_value = cached
+
+        with (
+            patch.object(
+                WorkerBoto3Session,
+                "refresh_credentials",
+                side_effect=DeadlineRequestUnrecoverableError(Exception("Conflict")),
+            ) as mock_refresh,
+            patch.object(worker_boto3_session_mod, "_logger") as mock_logger,
+        ):
+            # WHEN
+            session = WorkerBoto3Session(
+                bootstrap_session=bootstrap_session, config=config, worker_id=worker_id
+            )
+
+        # THEN
+        mock_refresh.assert_called_once()
+        mock_logger.warning.assert_called_once()
+        assert session.get_credentials().expiry == cached["expiration"]
+
+
+class TestEnsureCredentialsValidFor:
+    @pytest.fixture
+    def session(
+        self,
+        bootstrap_session: MagicMock,
+        config: Configuration,
+        worker_id: str,
+        file_cache_cls_mock: MagicMock,
+        temporary_credentials_cls_mock: MagicMock,
+    ) -> WorkerBoto3Session:
+        temporary_credentials_cls_mock.from_cache.return_value = None
+        with patch.object(WorkerBoto3Session, "refresh_credentials"):
+            session = WorkerBoto3Session(
+                bootstrap_session=bootstrap_session, config=config, worker_id=worker_id
+            )
+        return session
+
+    def _set_expiry(self, session: WorkerBoto3Session, time_remaining: timedelta) -> None:
+        creds = dict(SAMPLE_DEADLINE_CREDENTIALS)
+        creds["expiration"] = datetime.now(timezone.utc) + time_remaining
+        session.get_credentials().set_credentials(creds)  # type: ignore[attr-defined]
+
+    def test_no_refresh_when_lifetime_is_enough(self, session: WorkerBoto3Session) -> None:
+        # GIVEN
+        self._set_expiry(session, timedelta(minutes=30))
+
+        with patch.object(session, "refresh_credentials") as mock_refresh:
+            # WHEN
+            result = session.ensure_credentials_valid_for(timedelta(minutes=20))
+
+        # THEN
+        assert result is True
+        mock_refresh.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "refreshed_lifetime, expected",
+        [
+            pytest.param(timedelta(hours=1), True, id="refreshed credentials cover it"),
+            pytest.param(timedelta(minutes=50), False, id="refreshed credentials still short"),
+        ],
+    )
+    def test_refreshes_when_lifetime_is_short(
+        self, session: WorkerBoto3Session, refreshed_lifetime: timedelta, expected: bool
+    ) -> None:
+        # GIVEN
+        self._set_expiry(session, timedelta(minutes=30))
+
+        with patch.object(
+            session,
+            "refresh_credentials",
+            side_effect=lambda: self._set_expiry(session, refreshed_lifetime),
+        ) as mock_refresh:
+            # WHEN
+            result = session.ensure_credentials_valid_for(timedelta(minutes=55))
+
+        # THEN
+        mock_refresh.assert_called_once()
+        assert result is expected
+
+    def test_reraises_when_expired_and_refresh_fails(self, session: WorkerBoto3Session) -> None:
+        # GIVEN
+        self._set_expiry(session, timedelta(seconds=-1))
+        error = DeadlineRequestUnrecoverableError(Exception("Inner"))
+
+        with patch.object(session, "refresh_credentials", side_effect=error):
+            # THEN
+            with pytest.raises(DeadlineRequestUnrecoverableError) as exc_info:
+                # WHEN
+                session.ensure_credentials_valid_for(timedelta(minutes=10))
+
+        assert exc_info.value is error
 
 
 SAMPLE_DEADLINE_CREDENTIALS = {
@@ -191,6 +330,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None
@@ -250,6 +390,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None
@@ -314,6 +455,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None
@@ -354,6 +496,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None
@@ -396,6 +539,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None
@@ -453,6 +597,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None
@@ -500,6 +645,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None
@@ -546,6 +692,7 @@ class TestRefreshCredentials:
         ):
             # Mocks to get through WorkerBoto3Session.__init__
             mock_creds_object = MagicMock()
+            mock_creds_object.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
             mock_creds_object.are_expired.return_value = False
             mock_get_creds.return_value = mock_creds_object
             temporary_credentials_cls_mock.from_cache.return_value = None

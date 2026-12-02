@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 from botocore.utils import JSONFileCache
@@ -13,6 +14,7 @@ from ..aws.deadline import (
     assume_fleet_role_for_worker,
 )
 from .boto3_sessions import BaseBoto3Session, SettableCredentials
+from .credentials_refresher import AwsCredentialsRefresher
 from .temporary_credentials import TemporaryCredentials
 from ..log_messages import (
     FilesystemLogEvent,
@@ -22,6 +24,14 @@ from ..log_messages import (
 )
 
 _logger = logging.getLogger(__name__)
+
+STARTUP_MIN_CREDENTIALS_LIFETIME = AwsCredentialsRefresher.MIN_MANDATORY_REFRESH_TIMEOUT
+"""Cached credentials loaded at startup are refreshed if they expire sooner than this.
+
+Matches the refresher's mandatory refresh timeout: if fewer than this remain after a failed
+refresh, the AwsCredentialsRefresher treats it as fatal, so starting inside this window would
+leave no room for a retry.
+"""
 
 
 class WorkerBoto3Session(BaseBoto3Session):
@@ -61,6 +71,59 @@ class WorkerBoto3Session(BaseBoto3Session):
         if credentials_object.are_expired():
             # May raise an exception
             self.refresh_credentials()
+        else:
+            # Cached credentials that are close to expiry must be refreshed now. Otherwise
+            # the first API calls after startup can be signed with credentials that expire
+            # before the AwsCredentialsRefresher's first scheduled refresh.
+            self.ensure_credentials_valid_for(STARTUP_MIN_CREDENTIALS_LIFETIME)
+
+    def time_until_expiry(self) -> timedelta:
+        """Returns how long until this Session's credentials expire. Negative if they already have."""
+        credentials_object = cast(SettableCredentials, self.get_credentials())
+        return credentials_object.expiry - datetime.now(timezone.utc)
+
+    def ensure_credentials_valid_for(self, min_lifetime: timedelta) -> bool:
+        """Refresh this Session's credentials if they expire in less than min_lifetime.
+
+        If the refresh fails while the current credentials are still valid, then a warning is
+        logged and the current credentials are kept; the AwsCredentialsRefresher retries later.
+        If the current credentials have already expired, then the failure is re-raised.
+
+        Returns:
+            bool -- True if the credentials expire in min_lifetime or later after this call.
+
+        Raises:
+            DeadlineRequestUnrecoverableError -- When the refresh failed and the current
+            credentials have expired.
+        """
+        time_remaining = self.time_until_expiry()
+        if time_remaining >= min_lifetime:
+            return True
+
+        _logger.info(
+            AwsCredentialsLogEvent(
+                op=AwsCredentialsLogEventOp.REFRESH,
+                resource=self._worker_id,
+                message=(
+                    f"Worker AWS Credentials expire in {int(time_remaining.total_seconds())}s, "
+                    f"less than the required {int(min_lifetime.total_seconds())}s. Refreshing them now."
+                ),
+            )
+        )
+        try:
+            self.refresh_credentials()
+        except DeadlineRequestUnrecoverableError as e:
+            if cast(SettableCredentials, self.get_credentials()).are_expired():
+                raise
+            _logger.warning(
+                AwsCredentialsLogEvent(
+                    op=AwsCredentialsLogEventOp.REFRESH,
+                    resource=self._worker_id,
+                    message=f"Could not refresh Worker AWS Credentials; continuing with the current ones: {e}",
+                )
+            )
+
+        return self.time_until_expiry() >= min_lifetime
 
     def refresh_credentials(self) -> None:
         """Attempt a refresh of the AWS Credentials stored in this Session by
