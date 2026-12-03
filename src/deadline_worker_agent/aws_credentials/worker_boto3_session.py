@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from pathlib import Path
 from typing import Any, cast
 
 from botocore.utils import JSONFileCache
@@ -22,6 +24,9 @@ from ..log_messages import (
 )
 
 _logger = logging.getLogger(__name__)
+
+_CACHE_WRITE_ATTEMPTS = 5
+_CACHE_WRITE_RETRY_DELAY_SECONDS = 0.2
 
 
 class WorkerBoto3Session(BaseBoto3Session):
@@ -44,6 +49,7 @@ class WorkerBoto3Session(BaseBoto3Session):
         self._bootstrap_session = bootstrap_session
         self._file_cache = JSONFileCache(working_dir=config.worker_credentials_dir)
         self._creds_filename = f"{worker_id}"  # note: .json extension added by JSONFileCache
+        self._worker_credentials_dir = config.worker_credentials_dir
 
         self._farm_id = config.farm_id
         self._fleet_id = config.fleet_id
@@ -61,6 +67,12 @@ class WorkerBoto3Session(BaseBoto3Session):
         if credentials_object.are_expired():
             # May raise an exception
             self.refresh_credentials()
+
+    @property
+    def credentials_file_path(self) -> Path:
+        """The file where the Fleet Role AWS Credentials are cached, in the JSON format that an
+        AWS profile's credential_process setting expects. Each refresh rewrites it."""
+        return Path(self._worker_credentials_dir) / f"{self._creds_filename}.json"
 
     def refresh_credentials(self) -> None:
         """Attempt a refresh of the AWS Credentials stored in this Session by
@@ -132,7 +144,6 @@ class WorkerBoto3Session(BaseBoto3Session):
             raise DeadlineRequestUnrecoverableError(e)
 
         assert temporary_creds is not None  # For type checker
-        temporary_creds.cache(cache=self._file_cache, cache_key=self._creds_filename)
         credentials_object.set_credentials(temporary_creds.to_deadline())
 
         _logger.info(
@@ -143,10 +154,67 @@ class WorkerBoto3Session(BaseBoto3Session):
                 expiry=str(temporary_creds.expiry_time),
             )
         )
-        _logger.info(
-            FilesystemLogEvent(
-                op=FilesystemLogEventOp.WRITE,
-                filepath=str(self._file_cache._convert_cache_key(self._creds_filename)),
-                message="Worker AWS Credentials cached.",
+        self._cache_credentials(temporary_creds)
+
+    def _cache_credentials(self, temporary_creds: TemporaryCredentials) -> None:
+        """Writes the credentials to the cache file, retrying briefly if the write fails.
+
+        Other processes read the cache file through the host configuration script's credential
+        process. botocore versions that replace the file atomically fail the write on Windows
+        while a reader holds it open; readers hold it only briefly, so a short retry gets the new
+        credentials to them before the old ones expire. (Older botocore versions rewrite the file
+        in place instead, so a reader can rarely see a partial file and must retry.) If every
+        attempt fails, log rather than raise: the new credentials are already in memory, and
+        raising would stop the refresh schedule.
+        """
+        for attempt in range(1, _CACHE_WRITE_ATTEMPTS + 1):
+            temp_files_before = self._cache_temp_files()
+            try:
+                temporary_creds.cache(cache=self._file_cache, cache_key=self._creds_filename)
+            except OSError as e:
+                # botocore writes a temporary file and then replaces the cache file with it. When
+                # the replace fails, the temporary file, which holds the new credentials, stays.
+                self._remove_cache_temp_files(keep=temp_files_before)
+                if attempt < _CACHE_WRITE_ATTEMPTS:
+                    time.sleep(_CACHE_WRITE_RETRY_DELAY_SECONDS * attempt)
+                    continue
+                _logger.warning(
+                    FilesystemLogEvent(
+                        op=FilesystemLogEventOp.WRITE,
+                        filepath=str(self.credentials_file_path),
+                        message=(
+                            f"Failed to cache Worker AWS Credentials after {attempt} attempts: {e}"
+                        ),
+                    )
+                )
+                return
+            _logger.info(
+                FilesystemLogEvent(
+                    op=FilesystemLogEventOp.WRITE,
+                    filepath=str(self.credentials_file_path),
+                    message="Worker AWS Credentials cached.",
+                )
             )
-        )
+            return
+
+    def _cache_temp_files(self) -> set[Path]:
+        """Returns the temporary files that botocore's JSONFileCache has left in the cache
+        directory."""
+        try:
+            return set(Path(self._worker_credentials_dir).glob("*.tmp"))
+        except OSError:
+            return set()
+
+    def _remove_cache_temp_files(self, *, keep: set[Path]) -> None:
+        """Removes temporary files in the cache directory, except those in keep."""
+        for temp_file in self._cache_temp_files() - keep:
+            try:
+                temp_file.unlink()
+            except OSError as e:
+                _logger.warning(
+                    FilesystemLogEvent(
+                        op=FilesystemLogEventOp.DELETE,
+                        filepath=str(temp_file),
+                        message=f"Failed to remove a temporary Worker AWS Credentials file: {e}",
+                    )
+                )

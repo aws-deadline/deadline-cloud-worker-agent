@@ -3,14 +3,19 @@
 """Tests for the Host Configuration Script Runner"""
 
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from enum import Enum
 from logging import INFO, Handler, Logger, LogRecord, getLogger
 from botocore.credentials import Credentials
+from botocore.utils import JSONFileCache
 from pathlib import Path
 import random
 import string
-from typing import Any, List
+from typing import Any, Callable, Dict, Iterator, List, Optional
 import pytest
 
 from typing import Generator
@@ -57,6 +62,12 @@ def config_file_mock() -> Generator[MagicMock, None, None]:
         side_effect=FileNotFoundError(),
     ) as mock_config_file_load:
         yield mock_config_file_load
+
+
+FLEET_CREDENTIALS_JSON = (
+    '{"Version": 1, "AccessKeyId": "fleet_access_key_id", "SecretAccessKey": "fleet_secret",'
+    ' "SessionToken": "fleet_token", "Expiration": "2099-01-01T00:00:00Z"}'
+)
 
 
 def _config(
@@ -146,10 +157,18 @@ class TestHostConfigurationScriptRunner:
         timeout: int,
         tmp: Path,
         queue_handler: Handler,
+        prepare_credentials_dir: Optional[Callable[[Path], None]] = None,
     ) -> HostConfigurationScriptRunner:
-        """Create a Host Configuration Script Runner"""
+        """Create a Host Configuration Script Runner. prepare_credentials_dir, if given, is called
+        with the credentials directory before the cached credentials and the credential process
+        script are written to it."""
 
         configuration = _config(tmp)
+        configuration.worker_credentials_dir.mkdir(parents=True, exist_ok=True)
+        if prepare_credentials_dir is not None:
+            prepare_credentials_dir(configuration.worker_credentials_dir)
+        credentials_file_path = configuration.worker_credentials_dir / "worker-credentials.json"
+        credentials_file_path.write_text(FLEET_CREDENTIALS_JSON)
 
         mock_boto = MagicMock()
         mock_boto.get_credentials.return_value = Credentials(
@@ -157,6 +176,7 @@ class TestHostConfigurationScriptRunner:
             secret_key="secret_access_key",
             token="session_token",
         )
+        mock_boto.credentials_file_path = credentials_file_path
 
         runner = HostConfigurationScriptRunner(
             logger=build_logger(queue_handler),
@@ -217,9 +237,19 @@ class TestHostConfigurationScriptRunner:
                     "AWS_ACCESS_KEY_ID=access_key_id",
                     "AWS_SECRET_ACCESS_KEY=secret_access_key",
                     "AWS_SESSION_TOKEN=session_token",
+                    "DEADLINE_FLEET_ROLE_CREDENTIAL_PROCESS=",
+                    "get_fleet_aws_credentials.",
                 ],
                 TestOS.LINUX,
                 id="Environment Variables are set test case",
+            ),
+            pytest.param(
+                '"$DEADLINE_FLEET_ROLE_CREDENTIAL_PROCESS"\nexit 0',
+                300,
+                True,
+                ['"AccessKeyId": "fleet_access_key_id"'],
+                TestOS.LINUX,
+                id="Fleet credential process prints the cached Fleet Role credentials",
             ),
             pytest.param(
                 """echo Hello
@@ -261,9 +291,19 @@ Get-ChildItem env: | ForEach-Object { "$($_.Name)=$($_.Value)" }
                     "AWS_ACCESS_KEY_ID=access_key_id",
                     "AWS_SECRET_ACCESS_KEY=secret_access_key",
                     "AWS_SESSION_TOKEN=session_token",
+                    "DEADLINE_FLEET_ROLE_CREDENTIAL_PROCESS=",
+                    "get_fleet_aws_credentials.",
                 ],
                 TestOS.WIN32,
                 id="Environment Variables are set test case",
+            ),
+            pytest.param(
+                "& $env:DEADLINE_FLEET_ROLE_CREDENTIAL_PROCESS\nexit 0",
+                300,
+                True,
+                ['"AccessKeyId": "fleet_access_key_id"'],
+                TestOS.WIN32,
+                id="Fleet credential process prints the cached Fleet Role credentials windows",
             ),
         ),
     )
@@ -305,6 +345,141 @@ Get-ChildItem env: | ForEach-Object { "$($_.Name)=$($_.Value)" }
 
         for log in expected_logs:
             assert any(log in m for m in messages)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Uses a POSIX shell script")
+    def test_fleet_credential_process_not_set_when_script_cannot_be_written(
+        self,
+        message_queue: SimpleQueue,
+        queue_handler: QueueHandler,
+        tmp_path: Path,
+    ):
+        """The host configuration script still runs, without the variable, if the agent can't
+        write the credential process script."""
+
+        # GIVEN
+        with patch(
+            "deadline_worker_agent.startup.host_configuration_script.write_credential_process_script",
+            side_effect=PermissionError("denied"),
+        ):
+            runner = self._create_host_configuration_script_runner(
+                script='echo "fleet=${DEADLINE_FLEET_ROLE_CREDENTIAL_PROCESS:-unset}"\nexit 0',
+                timeout=300,
+                tmp=tmp_path,
+                queue_handler=queue_handler,
+            )
+
+        # WHEN
+        exit_code = runner.run()
+
+        # THEN
+        assert exit_code == 0
+        messages = collect_queue_messages(message_queue)
+        assert any("fleet=unset" in m for m in messages)
+        assert any(
+            "Could not write the Fleet Role credential process script" in m for m in messages
+        )
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Runs commands as another POSIX user")
+    def test_other_users_cannot_read_fleet_credentials_posix(self, queue_handler: QueueHandler):
+        """Another user can't read or run the credential process script, or read the credentials
+        file as botocore writes it, even in a directory that doesn't stop them."""
+
+        # GIVEN
+        other_user = "nobody"
+        _require_or_skip(
+            _can_sudo_as(other_user), f"passwordless sudo to run commands as {other_user}"
+        )
+        # pytest's tmp_path is under a directory only the current user can enter, and so is the
+        # macOS default temporary directory. Use a directory other users can enter, so that only
+        # the files' own permissions protect them.
+        base_dir = Path(tempfile.mkdtemp(prefix="deadline-fleet-credentials-", dir="/tmp"))
+        try:
+            base_dir.chmod(0o755)
+
+            def let_other_users_in(credentials_dir: Path) -> None:
+                directory = credentials_dir
+                while directory != base_dir:
+                    directory.chmod(0o755)
+                    directory = directory.parent
+
+            runner = self._create_host_configuration_script_runner(
+                script="exit 0",
+                timeout=300,
+                tmp=base_dir,
+                queue_handler=queue_handler,
+                prepare_credentials_dir=let_other_users_in,
+            )
+            script_path = runner._fleet_credential_process_path
+            assert script_path is not None
+            credentials_dir = script_path.parent
+            JSONFileCache(working_dir=str(credentials_dir))["botocore-cache"] = {"Version": 1}
+            cache_file_path = credentials_dir / "botocore-cache.json"
+            readable_path = credentials_dir / "readable.txt"
+            readable_path.write_text("readable")
+            readable_path.chmod(0o644)
+
+            # WHEN
+            readable = _run_as(other_user, ["cat", str(readable_path)])
+            denied = {
+                "read the script": _run_as(other_user, ["cat", str(script_path)]),
+                "run the script": _run_as(other_user, [str(script_path)]),
+                "read the cached credentials": _run_as(other_user, ["cat", str(cache_file_path)]),
+            }
+
+            # THEN the other user can read an unprotected file in the directory, so the
+            # directory isn't what stops them
+            assert readable.returncode == 0, readable.stdout
+            for action, result in denied.items():
+                assert result.returncode != 0, f"{other_user} could {action}: {result.stdout}"
+                assert "permission denied" in result.stdout.lower(), (
+                    f"expected permission denied when {other_user} tried to {action}, "
+                    f"got: {result.stdout}"
+                )
+        finally:
+            shutil.rmtree(base_dir)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Uses Windows users and ACLs")
+    def test_other_users_cannot_read_fleet_credentials_windows(
+        self, queue_handler: QueueHandler, tmp_path: Path
+    ):
+        """A standard user can't read the credential process script, even when the files in its
+        directory inherit read access for standard users."""
+        from deadline_worker_agent.file_system_operations import (
+            FileSystemPermissionEnum,
+            _set_windows_permissions,
+        )
+
+        # GIVEN
+        def let_users_read(credentials_dir: Path) -> None:
+            _set_windows_permissions(
+                path=credentials_dir,
+                agent_user_permission=FileSystemPermissionEnum.FULL_CONTROL,
+                users_group_permission=FileSystemPermissionEnum.READ,
+            )
+
+        runner = self._create_host_configuration_script_runner(
+            script="exit 0",
+            timeout=300,
+            tmp=tmp_path,
+            queue_handler=queue_handler,
+            prepare_credentials_dir=let_users_read,
+        )
+        script_path = runner._fleet_credential_process_path
+        assert script_path is not None
+        readable_path = script_path.parent / "readable.txt"
+        readable_path.write_text("readable")
+
+        # WHEN
+        with _temporary_windows_user() as (username, password):
+            results = _read_as_windows_user(username, password, [readable_path, script_path])
+
+        # THEN the user can read a file that inherits the directory's permissions, so the
+        # directory isn't what stops them
+        assert results[readable_path] is None, results[readable_path]
+        assert isinstance(results[script_path], PermissionError), (
+            f"expected PermissionError when a standard user read {script_path}, "
+            f"got: {results[script_path]!r}"
+        )
 
     def test_script_output_is_typed(
         self,
@@ -538,6 +713,102 @@ Get-ChildItem env: | ForEach-Object { "$($_.Name)=$($_.Value)" }
         # Verify the warning contains the expected details
         timeout_msg = timeout_messages[0]
         assert "Worker may be terminated by the service" in timeout_msg
+
+
+def _require_or_skip(available: bool, requirement: str) -> None:
+    """Skips the test when a requirement isn't available, except on GitHub Actions, where the
+    runners provide it and a skipped test would hide a failure."""
+    if available:
+        return
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        pytest.fail(f"This test needs {requirement}, which GitHub Actions runners provide.")
+    pytest.skip(f"Needs {requirement}")
+
+
+def _can_sudo_as(user: str) -> bool:
+    try:
+        result = subprocess.run(["sudo", "-n", "-u", user, "true"], capture_output=True)
+    except FileNotFoundError:
+        return False
+    return result.returncode == 0
+
+
+def _run_as(user: str, args: List[str]) -> subprocess.CompletedProcess:
+    """Runs args as user, with stderr merged into stdout."""
+    return subprocess.run(
+        ["sudo", "-n", "-u", user, "--", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        cwd="/",
+    )
+
+
+@contextmanager
+def _temporary_windows_user() -> Iterator[tuple[str, str]]:
+    """Creates a standard local user with a random password, and deletes it afterwards."""
+    import pywintypes
+    import secrets
+    import win32net
+    import win32netcon
+
+    username = f"dwa{secrets.token_hex(4)}"
+    password = f"Aa1!{secrets.token_urlsafe(24)}"
+    try:
+        win32net.NetUserAdd(
+            None,
+            1,
+            {
+                "name": username,
+                "password": password,
+                "priv": win32netcon.USER_PRIV_USER,
+                "flags": win32netcon.UF_SCRIPT | win32netcon.UF_DONT_EXPIRE_PASSWD,
+            },
+        )
+    except pywintypes.error as e:
+        _require_or_skip(False, f"permission to create a local user ({e})")
+    try:
+        try:
+            win32net.NetLocalGroupAddMembers(None, "Users", 3, [{"domainandname": username}])
+        except pywintypes.error as e:
+            ERROR_MEMBER_IN_ALIAS = 1378
+            if e.winerror != ERROR_MEMBER_IN_ALIAS:
+                raise
+        yield username, password
+    finally:
+        win32net.NetUserDel(None, username)
+
+
+def _read_as_windows_user(
+    username: str, password: str, paths: List[Path]
+) -> Dict[Path, Optional[OSError]]:
+    """Reads each path while impersonating the user. Returns the error for each path, or None if
+    the user could read it."""
+    import win32con
+    import win32security
+
+    token = win32security.LogonUser(
+        username,
+        ".",
+        password,
+        win32con.LOGON32_LOGON_NETWORK,
+        win32con.LOGON32_PROVIDER_DEFAULT,
+    )
+    results: Dict[Path, Optional[OSError]] = {}
+    try:
+        win32security.ImpersonateLoggedOnUser(token)
+        try:
+            for path in paths:
+                try:
+                    path.read_bytes()
+                    results[path] = None
+                except OSError as e:
+                    results[path] = e
+        finally:
+            win32security.RevertToSelf()
+    finally:
+        token.Close()
+    return results
 
 
 def _windows_file_permissions_test(file_path: str) -> None:

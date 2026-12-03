@@ -1,10 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
-from typing import Optional, Generator
+from pathlib import Path
+from typing import Any, Optional, Generator
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone, timedelta
 
 import pytest
+from botocore.utils import JSONFileCache
 
 from deadline_worker_agent.aws.deadline import DeadlineRequestUnrecoverableError
 import deadline_worker_agent.aws_credentials.worker_boto3_session as worker_boto3_session_mod
@@ -577,3 +579,137 @@ class TestRefreshCredentials:
             assert assume_role_mock.call_count == 2
             # Credentials were never updated since both attempts failed.
             mock_creds_object.set_credentials.assert_not_called()
+
+
+class TestCredentialsFilePath:
+    def test_matches_where_credentials_are_cached(
+        self,
+        bootstrap_session: MagicMock,
+        config: Configuration,
+        worker_id: str,
+        tmp_path: Path,
+    ) -> None:
+        # GIVEN
+        with (
+            patch.object(config, "worker_credentials_dir", new=tmp_path),
+            patch.object(WorkerBoto3Session, "get_credentials", MagicMock()) as mock_get_creds,
+        ):
+            mock_get_creds.return_value.are_expired.return_value = False
+            session = WorkerBoto3Session(
+                bootstrap_session=bootstrap_session, config=config, worker_id=worker_id
+            )
+
+            # WHEN the cache that refresh_credentials() uses writes an entry
+            JSONFileCache(working_dir=tmp_path)[worker_id] = {"Version": 1}
+
+        # THEN
+        assert session.credentials_file_path == tmp_path / f"{worker_id}.json"
+        assert session.credentials_file_path.is_file()
+
+
+class TestRefreshCredentialsCacheWriteRetry:
+    @pytest.fixture
+    def session_and_mocks(
+        self,
+        bootstrap_session: MagicMock,
+        config: Configuration,
+        worker_id: str,
+        file_cache_cls_mock: MagicMock,
+        temporary_credentials_cls_mock: MagicMock,
+    ) -> Generator[tuple[WorkerBoto3Session, MagicMock, MagicMock, MagicMock], None, None]:
+        with (
+            patch.object(WorkerBoto3Session, "get_credentials", MagicMock()) as mock_get_creds,
+            patch.object(WorkerBoto3Session, "client", MagicMock()),
+            patch.object(
+                worker_boto3_session_mod, "assume_fleet_role_for_worker"
+            ) as assume_role_mock,
+            patch.object(worker_boto3_session_mod.time, "sleep") as sleep_mock,
+        ):
+            mock_creds_object = MagicMock()
+            mock_creds_object.are_expired.return_value = False
+            mock_get_creds.return_value = mock_creds_object
+            temporary_credentials_cls_mock.from_cache.return_value = None
+            assume_role_mock.return_value = SAMPLE_ASSUME_ROLE_RESPONSE
+            mock_temporary_credentials = MagicMock()
+            temporary_credentials_cls_mock.from_deadline_assume_role_response.return_value = (
+                mock_temporary_credentials
+            )
+            session = WorkerBoto3Session(
+                bootstrap_session=bootstrap_session, config=config, worker_id=worker_id
+            )
+            yield session, mock_creds_object, mock_temporary_credentials, sleep_mock
+
+    def test_retries_until_write_succeeds(
+        self,
+        session_and_mocks: tuple[WorkerBoto3Session, MagicMock, MagicMock, MagicMock],
+    ) -> None:
+        # GIVEN a reader holds the file open for the first two writes
+        session, mock_creds_object, mock_temporary_credentials, sleep_mock = session_and_mocks
+        mock_temporary_credentials.cache.side_effect = [
+            PermissionError("file in use"),
+            PermissionError("file in use"),
+            None,
+        ]
+
+        # WHEN
+        session.refresh_credentials()
+
+        # THEN the file is written on the third attempt
+        assert mock_temporary_credentials.cache.call_count == 3
+        assert sleep_mock.call_count == 2
+        mock_creds_object.set_credentials.assert_called_once_with(
+            mock_temporary_credentials.to_deadline.return_value
+        )
+
+    def test_keeps_new_credentials_when_every_write_fails(
+        self,
+        session_and_mocks: tuple[WorkerBoto3Session, MagicMock, MagicMock, MagicMock],
+    ) -> None:
+        # GIVEN
+        session, mock_creds_object, mock_temporary_credentials, sleep_mock = session_and_mocks
+        mock_temporary_credentials.cache.side_effect = PermissionError("file in use")
+
+        # WHEN
+        with patch.object(worker_boto3_session_mod, "_logger") as logger_mock:
+            session.refresh_credentials()
+
+        # THEN no exception escapes, and the session uses the new credentials
+        assert (
+            mock_temporary_credentials.cache.call_count
+            == worker_boto3_session_mod._CACHE_WRITE_ATTEMPTS
+        )
+        assert sleep_mock.call_count == worker_boto3_session_mod._CACHE_WRITE_ATTEMPTS - 1
+        logger_mock.warning.assert_called_once()
+        assert "Failed to cache" in logger_mock.warning.call_args.args[0].getMessage()
+        mock_creds_object.set_credentials.assert_called_once_with(
+            mock_temporary_credentials.to_deadline.return_value
+        )
+
+    def test_removes_temporary_files_that_failed_writes_leave(
+        self,
+        session_and_mocks: tuple[WorkerBoto3Session, MagicMock, MagicMock, MagicMock],
+        tmp_path: Path,
+    ) -> None:
+        # GIVEN botocore leaves its temporary file behind when replacing the cache file fails,
+        # and the directory already holds a temporary file that this refresh didn't create
+        session, _, mock_temporary_credentials, _ = session_and_mocks
+        session._worker_credentials_dir = tmp_path
+        existing_temp_file = tmp_path / "existing.tmp"
+        existing_temp_file.write_text("{}")
+        written_temp_files: list[Path] = []
+
+        def failing_cache(**kwargs: Any) -> None:
+            temp_file = tmp_path / f"attempt{len(written_temp_files)}.tmp"
+            temp_file.write_text("{}")
+            written_temp_files.append(temp_file)
+            raise PermissionError("file in use")
+
+        mock_temporary_credentials.cache.side_effect = failing_cache
+
+        # WHEN
+        session.refresh_credentials()
+
+        # THEN each attempt's temporary file is removed, and the existing one is kept
+        assert len(written_temp_files) == worker_boto3_session_mod._CACHE_WRITE_ATTEMPTS
+        assert not any(temp_file.exists() for temp_file in written_temp_files)
+        assert existing_temp_file.exists()
