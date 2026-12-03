@@ -28,9 +28,11 @@ _logger = logging.getLogger(__name__)
 STARTUP_MIN_CREDENTIALS_LIFETIME = AwsCredentialsRefresher.MIN_MANDATORY_REFRESH_TIMEOUT
 """Cached credentials loaded at startup are refreshed if they expire sooner than this.
 
-Matches the refresher's mandatory refresh timeout: if fewer than this remain after a failed
-refresh, the AwsCredentialsRefresher treats it as fatal, so starting inside this window would
-leave no room for a retry.
+A refresh that fails here is not fatal: the cached credentials are kept while they are valid.
+In the AwsCredentialsRefresher, a refresh that fails is fatal, and so is one that succeeds but
+leaves less than the mandatory refresh timeout. Refreshing here gives the worker one attempt
+that is not fatal before the refresher's first scheduled refresh. The value equals the
+refresher's mandatory refresh timeout.
 """
 
 
@@ -86,7 +88,9 @@ class WorkerBoto3Session(BaseBoto3Session):
         """Refresh this Session's credentials if they expire in less than min_lifetime.
 
         If the refresh fails while the current credentials are still valid, then a warning is
-        logged and the current credentials are kept; the AwsCredentialsRefresher retries later.
+        logged and the current credentials are kept. The next attempt is the
+        AwsCredentialsRefresher's next scheduled refresh, and it is the only one: if that
+        refresh fails, the refresher invokes its failure callback and the worker stops.
         If the current credentials have already expired, then the failure is re-raised.
 
         Returns:
