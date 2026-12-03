@@ -52,6 +52,9 @@ class AwsCredentialsRefresher:
     MIN_MANDATORY_REFRESH_TIMEOUT = timedelta(minutes=10)
     assert MIN_MANDATORY_REFRESH_TIMEOUT + timedelta(minutes=5) <= MIN_ADVISORY_REFRESH_TIMEOUT
 
+    # How long to wait between refresh attempts within the advisory refresh period.
+    ADVISORY_RETRY_INTERVAL = timedelta(minutes=1)
+
     _session: BaseBoto3Session
     _resource: dict[str, str]
     _advisory_refresh_timeout: timedelta
@@ -139,10 +142,14 @@ class AwsCredentialsRefresher:
             # If we're not in the advisory refresh period, then
             # try to refresh at the start of the advisory period.
             refresh_in = time_remaining - self._advisory_refresh_timeout
+        elif time_remaining <= self.ADVISORY_RETRY_INTERVAL:
+            # The credentials expire before the next retry would run, so refresh now
+            # rather than letting them lapse while requests are still being signed with them.
+            refresh_in = timedelta(0)
         else:
             # If we're within the advisory period, then retry every minute as long as we
             # are allowed to retry.
-            refresh_in = timedelta(minutes=1)
+            refresh_in = self.ADVISORY_RETRY_INTERVAL
 
         self._timer = Timer(refresh_in.total_seconds(), self._refresh)
         self._timer.name = f"AwsCredentialsRefresher({self._resource['resource']})"
@@ -189,4 +196,9 @@ class AwsCredentialsRefresher:
             credentials = cast(SettableCredentials, self._session.get_credentials())
             self._failure_callback(TimeoutError(credentials.expiry))
         else:
-            self._set_timer(time_now, time_remaining)
+            with self._context_lock:
+                # The context may have been fully exited while this refresh was in flight.
+                # __exit__ has then already cancelled the timer, and arming a new one would
+                # leave a non-daemon thread refreshing forever with no owner.
+                if self._context_count > 0:
+                    self._set_timer(time_now, time_remaining)

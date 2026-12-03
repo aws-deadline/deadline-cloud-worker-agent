@@ -1,5 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
+import threading
+
 import pytest
 from unittest.mock import MagicMock, patch
 from datetime import timedelta, datetime, timezone
@@ -71,6 +73,10 @@ class TestAwsCredentialRefresherInit:
             # Note: advisory is 15 minutes by default
             pytest.param(timedelta(minutes=20), 5 * 60, id="outside advisory period"),
             pytest.param(timedelta(minutes=5), 60, id="inside advisory period"),
+            pytest.param(timedelta(seconds=61), 60, id="just over one minute remaining"),
+            pytest.param(timedelta(minutes=1), 0, id="one minute remaining"),
+            pytest.param(timedelta(seconds=28), 0, id="expires before the next retry"),
+            pytest.param(timedelta(seconds=-5), 0, id="already expired"),
         ],
     )
     def test_set_timer(self, time_remaining: timedelta, expected_refresh_seconds: int) -> None:
@@ -164,6 +170,9 @@ class TestAwsCredentialRefresherInit:
                 session=session,
                 failure_callback=callback,
             )
+
+            # The timer only runs while the context is entered.
+            refresher._context_count = 1
 
             # WHEN
             refresher._refresh()
@@ -292,6 +301,9 @@ class TestAwsCredentialRefresherInit:
             )
             session.refresh_credentials.side_effect = exception
 
+            # The timer only runs while the context is entered.
+            refresher._context_count = 1
+
             # WHEN
             refresher._refresh()
 
@@ -300,3 +312,70 @@ class TestAwsCredentialRefresherInit:
 
             mock_time_to_expiry.assert_called_once()
             mock_set_timer.assert_called_once()
+
+
+class TestRefreshAfterExit:
+    def test_exit_during_refresh_leaves_no_timer(self) -> None:
+        # A refresh that is still in flight when the context is fully exited must not
+        # arm a new timer: nothing would cancel it, and as a non-daemon thread it would
+        # keep the process from exiting.
+
+        # GIVEN credentials with 30 s left, so entering the context refreshes immediately,
+        # and a refresh that blocks until the context has been exited.
+        credentials = SettableCredentials()
+        credentials.expiry = datetime.now(timezone.utc) + timedelta(seconds=30)
+        session = MagicMock()
+        session.get_credentials.return_value = credentials
+        in_flight = threading.Event()
+        exited = threading.Event()
+
+        def slow_refresh() -> None:
+            in_flight.set()
+            assert exited.wait(timeout=5)
+            credentials.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+
+        session.refresh_credentials.side_effect = slow_refresh
+        refresher = AwsCredentialsRefresher(
+            resource={"resource": "worker-1234"},
+            session=session,
+            failure_callback=MagicMock(),
+        )
+
+        # WHEN the owner exits while the refresh is in flight
+        with refresher:
+            assert in_flight.wait(timeout=5)
+            refresh_thread = refresher._timer
+        exited.set()
+        assert refresh_thread is not None
+        refresh_thread.join(timeout=5)
+
+        # THEN the refresh completed and nothing is left scheduled
+        assert not refresh_thread.is_alive()
+        session.refresh_credentials.assert_called_once()
+        leaked = refresher._timer
+        if leaked is not None:
+            leaked.cancel()
+        assert leaked is None
+
+    def test_refresh_while_entered_reschedules(self) -> None:
+        # GIVEN an entered refresher whose refresh succeeds
+        credentials = SettableCredentials()
+        credentials.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+        session = MagicMock()
+        session.get_credentials.return_value = credentials
+        refresher = AwsCredentialsRefresher(
+            resource={"resource": "worker-1234"},
+            session=session,
+            failure_callback=MagicMock(),
+        )
+
+        with patch.object(refresher_mod, "Timer", MagicMock()) as mock_timer_cls:
+            with refresher:
+                mock_timer_cls.reset_mock()
+
+                # WHEN
+                refresher._refresh()
+
+                # THEN a new timer is armed for the start of the advisory period
+                mock_timer_cls.assert_called_once()
+                assert mock_timer_cls.call_args.args[0] == pytest.approx(45 * 60, abs=5)

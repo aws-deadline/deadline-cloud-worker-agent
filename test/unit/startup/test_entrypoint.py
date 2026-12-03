@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from typing import Any, Generator, Optional
 from unittest.mock import ANY, MagicMock, call, patch
 from pathlib import Path
@@ -940,3 +941,58 @@ def test_fleet_host_config(
             sys_exit_mock.assert_called_once_with(1)
             mock_host_shutdown.assert_not_called()
             sleep_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "credentials_cover_timeout",
+    [
+        pytest.param(True, id="credentials cover the timeout"),
+        pytest.param(False, id="credentials expire before the timeout"),
+    ],
+)
+@patch.object(entrypoint_mod, "record_uncaught_exception_telemetry_event")
+@patch.object(entrypoint_mod.sys, "exit")
+def test_host_config_checks_credentials_cover_timeout(
+    sys_exit_mock: MagicMock,
+    telemetry_mock: MagicMock,
+    credentials_cover_timeout: bool,
+    mock_boto_session: MagicMock,
+    mock_fleet_host_configuration_runner: MagicMock,
+    host_configuration_script_timeout: int,
+) -> None:
+    """Before running the host configuration script, the agent makes sure the Fleet Role
+    credentials it passes to the script last at least the script timeout."""
+    # GIVEN
+    mock_fleet_host_configuration_runner.return_value.run.return_value = 0
+    mock_boto_session.ensure_credentials_valid_for.return_value = credentials_cover_timeout
+    mock_boto_session.time_until_expiry.return_value = timedelta(seconds=100)
+
+    call_order = MagicMock()
+    call_order.attach_mock(mock_boto_session.ensure_credentials_valid_for, "ensure")
+    call_order.attach_mock(mock_fleet_host_configuration_runner, "runner")
+
+    with patch.object(entrypoint_mod, "_logger") as logger:
+        # WHEN
+        entrypoint()
+
+    # THEN
+    mock_boto_session.ensure_credentials_valid_for.assert_called_once_with(
+        timedelta(seconds=host_configuration_script_timeout)
+    )
+    # The check happens before the runner captures the credentials into its environment.
+    names = [name for name, _, _ in call_order.mock_calls]
+    assert names.index("ensure") < names.index("runner")
+    # The script runs either way.
+    mock_fleet_host_configuration_runner.return_value.run.assert_called_once()
+
+    warnings = [
+        arg.msg
+        for args, kwargs in logger.warning.call_args_list
+        for arg in list(args) + list(kwargs.values())
+        if isinstance(arg, WorkerHostConfigurationLogEvent)
+    ]
+    if credentials_cover_timeout:
+        assert warnings == []
+    else:
+        assert len(warnings) == 1
+        assert "before the host configuration timeout" in warnings[0]

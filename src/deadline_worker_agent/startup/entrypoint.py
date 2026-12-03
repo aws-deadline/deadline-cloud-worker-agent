@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from time import sleep
 from botocore.exceptions import NoRegionError
 from logging.handlers import TimedRotatingFileHandler
@@ -482,6 +483,24 @@ def _host_configuration(
                 status=WorkerHostConfigurationStatus.RUNNING,
             )
         )
+        # The script receives the Fleet Role credentials as static environment variables, and
+        # nothing refreshes them while it runs. Make sure they last at least as long as the
+        # script is allowed to run.
+        host_config_timeout = timedelta(seconds=worker_bootstrap.host_config.script_timeout_seconds)
+        if not session.ensure_credentials_valid_for(host_config_timeout):
+            _logger.warning(
+                WorkerHostConfigurationLogEvent(
+                    farm_id=config.farm_id,
+                    fleet_id=config.fleet_id,
+                    worker_id=worker_id,
+                    message=(
+                        f"Worker AWS Credentials expire in {int(session.time_until_expiry().total_seconds())}s, "
+                        f"before the host configuration timeout of {int(host_config_timeout.total_seconds())}s. "
+                        "AWS calls the script makes after the credentials expire will fail."
+                    ),
+                    status=WorkerHostConfigurationStatus.RUNNING,
+                )
+            )
         host_config_runner = HostConfigurationScriptRunner(
             logger=_logger,
             configuration=config,
