@@ -285,6 +285,26 @@ class TestEnsureCredentialsValidFor:
         mock_refresh.assert_called_once()
         assert result is expected
 
+    def test_returns_false_when_refresh_fails_and_credentials_still_valid(
+        self, session: WorkerBoto3Session
+    ) -> None:
+        # GIVEN credentials that are valid but shorter than required, and a refresh that fails
+        self._set_expiry(session, timedelta(minutes=30))
+        error = DeadlineRequestUnrecoverableError(Exception("Conflict"))
+
+        with (
+            patch.object(session, "refresh_credentials", side_effect=error) as mock_refresh,
+            patch.object(worker_boto3_session_mod, "_logger") as mock_logger,
+        ):
+            # WHEN
+            result = session.ensure_credentials_valid_for(timedelta(minutes=55))
+
+        # THEN the caller is told the credentials are still short, and the failure is logged
+        mock_refresh.assert_called_once()
+        assert result is False
+        mock_logger.warning.assert_called_once()
+        assert "Could not refresh" in mock_logger.warning.call_args.args[0].getMessage()
+
     def test_reraises_when_expired_and_refresh_fails(self, session: WorkerBoto3Session) -> None:
         # GIVEN
         self._set_expiry(session, timedelta(seconds=-1))

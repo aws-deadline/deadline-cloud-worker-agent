@@ -196,4 +196,9 @@ class AwsCredentialsRefresher:
             credentials = cast(SettableCredentials, self._session.get_credentials())
             self._failure_callback(TimeoutError(credentials.expiry))
         else:
-            self._set_timer(time_now, time_remaining)
+            with self._context_lock:
+                # The context may have been fully exited while this refresh was in flight.
+                # __exit__ has then already cancelled the timer, and arming a new one would
+                # leave a non-daemon thread refreshing forever with no owner.
+                if self._context_count > 0:
+                    self._set_timer(time_now, time_remaining)
