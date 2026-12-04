@@ -1,0 +1,70 @@
+# The OpenJD release train for this repository. Normal releases run in GitHub Actions: when a parent publishes (or on
+# the daily schedule) the train opens or updates one bump PR (bot/rt-bump) of this repository's openjd-* pins; its
+# merge dispatches this repository's own Release: Bump; after Release: Publish succeeds the train dispatches the
+# downstream repositories. AWS is asked only when the bump PR's CI fails, to run the train's fix agent. All the logic
+# and its checks live in the reusable workflow; this caller only sets the triggers and forwards the variables and
+# secrets.
+#
+# Inert until an admin sets the variable RELEASE_TRAIN_ENABLED=true (the job is skipped otherwise).
+# RELEASE_TRAIN_MODE must be live (any other value runs nothing). Optional secrets: RELEASE_TRAIN_ROLE (the AWS role
+# that may invoke the gateway's fix phase; without it no fix agent runs), RELEASE_TRAIN_PR_TOKEN (a bot user's token
+# with Pull requests: read and write on this repository only; without it the bump PR is opened with GITHUB_TOKEN and
+# a maintainer starts its CI), and the dispatch tokens below.
+#
+# Review and squash-merge the bump PR as usual. A bump PR the fix agent changed is labelled agent-modified; its CI
+# waits for a maintainer to start it. The daily schedule is the backstop for an event that went missing.
+
+name: Release train
+
+on:
+  schedule:
+    # Daily backstop, off the hour.
+    - cron: "17 6 * * *"
+    # Monday check for a weekly release; the train decides. Pause with the repo variable RELEASE_TRAIN_WEEKLY=false.
+    - cron: "17 15 * * 1"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Release what is merged now (Release: Bump) instead of planning a bump"
+        type: boolean
+        default: false
+  push:
+    # The default branch: a merged bump PR starts the release right away.
+    branches: [mainline]
+  # Release: Publish completing (the downstream dispatch) and this repository's PR CI completing (a failed run of
+  # the train's own bump PR asks for the fix agent). The run only signals: it runs this file from the default
+  # branch, and the reusable workflow reads only the triggering run's ids, conclusion, head repository, branch and
+  # path; nothing of a PR is checked out, and the gateway re-checks every claim.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ["Release: Publish", "Code Quality"]
+    types: [completed]
+
+# One run at a time per repository; a run that finds nothing to do takes a few seconds.
+concurrency:
+  group: release-train
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  train:
+    if: ${{ vars.RELEASE_TRAIN_ENABLED == 'true' }}
+    # Our own reusable workflow, referenced by branch like every aws-deadline/.github workflow (the
+    # aws-deadline zizmor policy allows that ref pin for aws-deadline/*).
+    uses: aws-deadline/.github/.github/workflows/reusable_release_train.yml@mainline
+    permissions:
+      contents: write # push bot/rt-bump
+      pull-requests: write # the train's PRs, their labels and comments
+      actions: write # dispatch this repository's own Release: Bump (live mode)
+      id-token: write # OIDC tokens for the AWS role and the gateway (the fix agent only)
+    with:
+      mode: ${{ vars.RELEASE_TRAIN_MODE }}
+      node: worker-agent
+      # The parents this repository pins (or, ?order, only waits for), read from their published releases.
+      parents: "openjd-model=OpenJobDescription/openjd-model-for-python openjd-sessions=OpenJobDescription/openjd-sessions-for-python openjd-cli=OpenJobDescription/openjd-cli?order"
+      ci_workflow: "Code Quality"
+      release: ${{ inputs.release == true }}
+    secrets:
+      role_arn: ${{ secrets.RELEASE_TRAIN_ROLE }}
+      # A PR-only token (not a dispatch token), used only to open the bump PR so its CI starts on its own.
+      pr_token: ${{ secrets.RELEASE_TRAIN_PR_TOKEN }}
