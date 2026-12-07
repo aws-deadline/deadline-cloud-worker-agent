@@ -49,9 +49,9 @@ permissions: {}
 jobs:
   train:
     if: ${{ vars.RELEASE_TRAIN_ENABLED == 'true' }}
-    # Our own reusable workflow, referenced by branch like every aws-deadline/.github workflow (the
-    # aws-deadline zizmor policy allows that ref pin for aws-deadline/*).
-    uses: aws-deadline/.github/.github/workflows/reusable_release_train.yml@mainline
+    # The OpenJD release train's reusable workflow in OpenJobDescription/.github, referenced by branch like the
+    # other shared .github workflows.
+    uses: OpenJobDescription/.github/.github/workflows/ojd_release_train.yml@mainline
     permissions:
       contents: write # push bot/rt-bump
       pull-requests: write # the train's PRs, their labels and comments
