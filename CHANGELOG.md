@@ -1,3 +1,10 @@
+## 0.33.8 (2026-12-07)
+
+### Features
+* Host configuration scripts now get a Fleet Role credential process that refreshes itself. Long-lived root processes started by the script, such as the amazon-efs-utils mount helper, efs-proxy, and watchdog for Amazon S3 Files or EFS mounts, can keep authenticating after the original credential snapshot expires. Scripts no longer need to read the agent's internal credentials cache. (#1150)
+
+### Bug Fixes
+* If a session fails during setup with an unexpected error, the agent now fails only that session and reports the failure to the service. Previously, the agent drained and stopped every session on the host and never reported the failure, so a restarted agent could get the same session and fail again. This happened in practice with the Rust session runtime. (#1131)
 ## 0.33.7 (2026-11-13)
 
 
