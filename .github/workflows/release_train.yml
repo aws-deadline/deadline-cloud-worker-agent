@@ -1,26 +1,25 @@
-# The OpenJD release train for this repository. Normal releases run in GitHub Actions: when a parent publishes (or on
-# the daily schedule) the train opens or updates one bump PR (bot/rt-bump) of this repository's openjd-* pins; its
-# merge dispatches this repository's own Release: Bump; after Release: Publish succeeds the train dispatches the
-# downstream repositories. AWS is asked only when the bump PR's CI fails, to run the train's fix agent. All the logic
-# and its checks live in the reusable workflow; this caller only sets the triggers and forwards the variables and
-# secrets.
+# The OpenJD release train for this repository, in GitHub Actions only. When a parent publishes (or on the weekly
+# schedule) the train opens or updates one bump PR (bot/rt-bump) of this repository's openjd-* pins; its merge, or a
+# weekly run whose bump had nothing to do, asks this repository's own semantic-release whether what is merged is
+# releasable and, if so, dispatches Release: Bump; after Release: Publish succeeds the train dispatches the downstream
+# repositories. All the logic and its checks live in the reusable workflow; this caller only sets the triggers and
+# forwards the variables and secrets.
 #
 # Inert until an admin sets the variable RELEASE_TRAIN_ENABLED=true (the job is skipped otherwise).
-# RELEASE_TRAIN_MODE must be live (any other value runs nothing). Optional secrets: RELEASE_TRAIN_ROLE (the AWS role
-# that may invoke the gateway's fix phase; without it no fix agent runs), RELEASE_TRAIN_PR_TOKEN (a bot user's token
-# with Pull requests: read and write on this repository only; without it the bump PR is opened with GITHUB_TOKEN and
-# a maintainer starts its CI), and the dispatch tokens below.
+# RELEASE_TRAIN_MODE must be live (any other value runs nothing). Optional secrets: RELEASE_TRAIN_PR_TOKEN (a bot
+# user's token with Pull requests: read and write on this repository only; without it the bump PR is opened with
+# GITHUB_TOKEN and a maintainer starts its CI), SLACK_WEBHOOK_URL (the Slack Workflow webhook for the train's
+# notifications; without it nothing is posted), SLACK_WEBHOOK_URL_ACTION (optional, for the notifications someone
+# must act on), and the dispatch tokens below.
 #
-# Review and squash-merge the bump PR as usual. A bump PR the fix agent changed is labelled agent-modified; its CI
-# waits for a maintainer to start it. The daily schedule is the backstop for an event that went missing.
+# Review and squash-merge the bump PR as usual. Runs wait for each other (the concurrency group), and a second release
+# in the same week is skipped while the release PR is open or once its tag is merged.
 
 name: Release train
 
 on:
   schedule:
-    # Daily backstop, off the hour.
-    - cron: "17 6 * * *"
-    # Monday check for a weekly release; the train decides. Pause with the repo variable RELEASE_TRAIN_WEEKLY=false.
+    # Weekly, off the hour; the release check decides whether anything is released.
     - cron: "17 15 * * 1"
   workflow_dispatch:
     inputs:
@@ -28,15 +27,19 @@ on:
         description: "Release what is merged now (Release: Bump) instead of planning a bump"
         type: boolean
         default: false
+      check:
+        description: "Also check whether what is merged is releasable, as the weekly schedule does"
+        type: boolean
+        default: false
   push:
     # The default branch: a merged bump PR starts the release right away.
     branches: [mainline]
-  # Release: Publish completing (the downstream dispatch) and this repository's PR CI completing (a failed run of
-  # the train's own bump PR asks for the fix agent). The run only signals: it runs this file from the default
-  # branch, and the reusable workflow reads only the triggering run's ids, conclusion, head repository, branch and
-  # path; nothing of a PR is checked out, and the gateway re-checks every claim.
+  # Release: Publish, Release: Bump and this repository's PR CI completing (the downstream dispatch, the release PR
+  # notification, and a failed run of the train's own bump PR). The run only signals: it runs this file from the
+  # default branch, and the reusable workflow reads only the triggering run's ids, conclusion, head repository, branch
+  # and path; nothing of a PR is checked out.
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: ["Release: Publish", "Code Quality"]
+    workflows: ["Release: Publish", "Release: Bump", "Code Quality"]
     types: [completed]
 
 # One run at a time per repository; a run that finds nothing to do takes a few seconds.
@@ -50,13 +53,13 @@ jobs:
   train:
     if: ${{ vars.RELEASE_TRAIN_ENABLED == 'true' }}
     # The OpenJD release train's reusable workflow in OpenJobDescription/.github, referenced by branch like the
-    # other shared .github workflows.
-    uses: OpenJobDescription/.github/.github/workflows/ojd_release_train.yml@mainline
+    # other shared .github workflows. The central zizmor policy allows ref pins for aws-deadline/* only, so this
+    # OpenJobDescription reference carries an inline ignore.
+    uses: OpenJobDescription/.github/.github/workflows/ojd_release_train.yml@mainline # zizmor: ignore[unpinned-uses]
     permissions:
       contents: write # push bot/rt-bump
       pull-requests: write # the train's PRs, their labels and comments
-      actions: write # dispatch this repository's own Release: Bump (live mode)
-      id-token: write # OIDC tokens for the AWS role and the gateway (the fix agent only)
+      actions: write # dispatch this repository's own Release: Bump
     with:
       mode: ${{ vars.RELEASE_TRAIN_MODE }}
       node: worker-agent
@@ -64,7 +67,9 @@ jobs:
       parents: "openjd-model=OpenJobDescription/openjd-model-for-python openjd-sessions=OpenJobDescription/openjd-sessions-for-python openjd-cli=OpenJobDescription/openjd-cli?order"
       ci_workflow: "Code Quality"
       release: ${{ inputs.release == true }}
+      check: ${{ inputs.check == true }}
     secrets:
-      role_arn: ${{ secrets.RELEASE_TRAIN_ROLE }}
       # A PR-only token (not a dispatch token), used only to open the bump PR so its CI starts on its own.
       pr_token: ${{ secrets.RELEASE_TRAIN_PR_TOKEN }}
+      slack_webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+      slack_webhook_action: ${{ secrets.SLACK_WEBHOOK_URL_ACTION }}
