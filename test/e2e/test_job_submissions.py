@@ -1941,19 +1941,30 @@ class TestJobSubmission:
             run_script=sleep_script,
         )
 
-        # Stopping the service sends the agent a SIGTERM (or the Windows service stop
-        # equivalent), which is what triggers the drain. The command differs by service
-        # manager: systemd on Linux, launchd on macOS, and the Windows service manager.
-        if os.environ["OPERATING_SYSTEM"] == "linux":
-            cmd_result = function_worker.send_command("sudo systemctl stop deadline-worker")
-        elif os.environ["OPERATING_SYSTEM"] == "macos":
-            cmd_result = function_worker.send_command(
-                f"sudo launchctl bootout system/{MACOS_LAUNCHD_LABEL}"
-            )
-        else:
-            cmd_result = function_worker.send_command("sc.exe stop DeadlineWorker")
-
-        assert cmd_result.exit_code == 0
+        @backoff.on_predicate(
+            wait_gen=backoff.constant,
+            max_time=120,
+            interval=10,
+        )
+        def task_run_has_started(current_job: Job) -> bool:
+            sessions: list[dict[str, Any]] = deadline_client.list_sessions(
+                farmId=current_job.farm.id, queueId=current_job.queue.id, jobId=current_job.id
+            ).get("sessions")
+            for session in sessions:
+                session_actions: list[dict[str, Any]] = deadline_client.list_session_actions(
+                    farmId=current_job.farm.id,
+                    queueId=current_job.queue.id,
+                    jobId=current_job.id,
+                    sessionId=session["sessionId"],
+                ).get("sessionActions")
+                LOG.info(f"Session actions for {session['sessionId']}: {session_actions}")
+                for session_action in session_actions:
+                    if (
+                        "taskRun" in session_action["definition"]
+                        and session_action["status"] == "RUNNING"
+                    ):
+                        return True
+            return False
 
         @backoff.on_predicate(
             wait_gen=backoff.constant,
@@ -1967,12 +1978,31 @@ class TestJobSubmission:
                 workerId=function_worker.worker_id,
             )
             LOG.info(
-                f"Waiting for {function_worker.worker_id} to transition to STOPPING/STOPPED status"
+                f"Waiting for {function_worker.worker_id} to transition to STOPPING/STOPPED"
+                f" status, current status: {response['status']}"
             )
 
             return response["status"] in ["STOPPED", "STOPPING"]
 
         try:
+            # Stop only after the sleep task is running, so the agent has finished starting
+            # and has work to drain when it receives the stop signal.
+            assert task_run_has_started(job)
+
+            # Stopping the service sends the agent a SIGTERM (or the Windows service stop
+            # equivalent), which is what triggers the drain. The command differs by service
+            # manager: systemd on Linux, launchd on macOS, and the Windows service manager.
+            if os.environ["OPERATING_SYSTEM"] == "linux":
+                cmd_result = function_worker.send_command("sudo systemctl stop deadline-worker")
+            elif os.environ["OPERATING_SYSTEM"] == "macos":
+                cmd_result = function_worker.send_command(
+                    f"sudo launchctl bootout system/{MACOS_LAUNCHD_LABEL}"
+                )
+            else:
+                cmd_result = function_worker.send_command("sc.exe stop DeadlineWorker")
+
+            assert cmd_result.exit_code == 0
+
             assert worker_stop(function_worker)
         finally:
             deadline_client.update_job(
