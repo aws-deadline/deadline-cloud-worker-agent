@@ -29,7 +29,7 @@ User Guide
 
 ## Compatibility
 
-The worker agent requires Python 3.10 or higher and is supported on Linux and Windows. The
+The worker agent requires Python 3.10 or higher and is supported on Linux, macOS, and Windows. The
 platform-specific requirements are listed below:
 
 **Linux:**
@@ -37,6 +37,21 @@ platform-specific requirements are listed below:
 *   Amazon Linux 2023 is recommended and tested. Its system `python3` is 3.9, so install a newer
     Python alongside it, for example `dnf install python3.11`.
 *   `sudo` must be installed
+
+**macOS:**
+
+*   `arm64` (Apple silicon) is recommended and tested
+*   The system `/usr/bin/python3` is 3.9, so install a newer Python, for example from
+    [python.org](https://www.python.org/downloads/macos/), in a location every user can read. The
+    agent runs a helper as each job user with the same interpreter.
+*   `sudo` must be installed
+*   The session root must be traversable by the queue's `jobRunAsUser`. The agent nests it under
+    `/var/lib/deadline` because the root volume is read only, so every job user must belong to the
+    job group (`--group`).
+*   The virtual file system (VFS) for job attachments is not supported, and
+    `--vfs-install-path` is rejected by the installer
+*   See [Set up a macOS worker host](https://docs.aws.amazon.com/deadline-cloud/latest/developerguide/worker-host-macos.html)
+    for the full procedure
 
 **Windows:**
 
@@ -97,7 +112,7 @@ command performs all worker host setup activities, such as:
 
 *   creates an operating system user account (specified by the `--user` argument) on the worker
     host that the worker will run as. `install-deadline-worker` accepts a previously created user.
-    The user defaults to `deadline-worker-agent` on Linux and `deadline-worker` on Windows.
+    The user defaults to `deadline-worker-agent` on Linux and macOS, and `deadline-worker` on Windows.
 *   creates a job user group (specified by `--group`, defaults to `deadline-job-users`) if required. The
     `install-deadline-worker` accepts an existing group.
 *   creates cache, log, and config directories, and an example config file
@@ -105,12 +120,6 @@ command performs all worker host setup activities, such as:
 *   modifies the config file using provided arguments
 *   [optionally] install/update an operating system service
     *   [optionally] start the operating system service
-
----
-
-**NOTE:** The `install-deadline-worker` command does not support MacOS at this time.
-
----
 
 To see the available command-line arguments, run:
 
