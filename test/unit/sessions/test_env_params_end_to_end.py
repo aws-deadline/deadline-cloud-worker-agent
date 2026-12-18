@@ -50,7 +50,10 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="the actions run bash
 _ACTION_TIMEOUT = 30.0
 _JOB_ID = "job-" + "1" * 32
 _STEP_ID = "step-" + "2" * 32
-_ENV_ID = f"JOB:{_JOB_ID}:Tool@{_STEP_ID}"
+# The forms the service sends for an Environment with parameters: one entity per
+# Step, whether a Job Template's own Environment or a Queue Environment.
+_ENV_ID = f"JOB:{_JOB_ID}:job@{_STEP_ID}:Tool"
+_QUEUE_ENV_ID = f"JOB:{_JOB_ID}:queueenv-{'3' * 32}@{_STEP_ID}:Tool"
 
 
 class _EnvOnlySession:
@@ -94,8 +97,18 @@ def _write(path: Path, text: str) -> dict[str, Any]:
     }
 
 
-def _details(out: Path, *, table: list[dict[str, str]]) -> EnvironmentDetails:
-    """The per-Step environment entity for Job Environment ``Tool``."""
+def _details(
+    out: Path,
+    *,
+    table: list[dict[str, str]],
+    env_id: str = _ENV_ID,
+    with_definitions: bool = True,
+) -> EnvironmentDetails:
+    """The per-Step environment entity for Environment ``Tool``.
+
+    The service strips ``envParameterDefinitions`` (and the other keys only job
+    creation reads) from the entity body; ``with_definitions=False`` sends it so.
+    """
     template = {
         "name": "Tool",
         "envParameterDefinitions": [
@@ -115,9 +128,11 @@ def _details(out: Path, *, table: list[dict[str, str]]) -> EnvironmentDetails:
             }
         },
     }
+    if not with_definitions:
+        del template["envParameterDefinitions"]
     payload: EnvironmentDetailsData = {
         "jobId": _JOB_ID,
-        "environmentId": _ENV_ID,
+        "environmentId": env_id,
         "schemaVersion": "jobtemplate-2023-09",
         "template": template,
         "extensions": ["ENV_PARAMS", "EXPR"],
@@ -167,20 +182,32 @@ def _wait(runtime: SessionRuntime) -> ActionState:
 
 
 class TestEnvParamsEndToEnd:
-    def test_rust_runtime_binds_env_params_on_enter_and_exit(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("env_id", "with_definitions"),
+        [
+            pytest.param(_ENV_ID, True, id="job-environment"),
+            pytest.param(_ENV_ID, False, id="job-environment-as-served"),
+            pytest.param(_QUEUE_ENV_ID, False, id="queue-environment-as-served"),
+        ],
+    )
+    def test_rust_runtime_binds_env_params_on_enter_and_exit(
+        self, tmp_path: Path, env_id: str, with_definitions: bool
+    ) -> None:
         """Env.Param.* resolves from the served table in onEnter (PATH mapped,
         RawParam unmapped) and again in onExit, without the exit action carrying
-        the values: the session keeps them from enter."""
+        the values: the session keeps them from enter. A Queue Environment's
+        values arrive the same way, and the body the service sends, without
+        its parameter definitions, enters the same."""
         out = tmp_path / "out"
         out.mkdir()
-        details = _details(out, table=_TABLE)
+        details = _details(out, table=_TABLE, env_id=env_id, with_definitions=with_definitions)
         assert isinstance(details.environment, dict)
 
         runtime = RustSessionRuntime(_config(tmp_path / "sessions", ("ENV_PARAMS", "EXPR")))
         # Typed as Any: it stands in for the real Session (see _EnvOnlySession).
         session: Any = _EnvOnlySession(runtime)
         try:
-            EnterEnvironmentAction(id="sessionaction-1", job_env_id=_ENV_ID, details=details).start(
+            EnterEnvironmentAction(id="sessionaction-1", job_env_id=env_id, details=details).start(
                 session=session,
                 executor=Mock(),  # type: ignore[arg-type]
             )
@@ -189,7 +216,7 @@ class TestEnvParamsEndToEnd:
                 "red:2:/local/dst/tools:/mnt/src/tools:env_params_check"
             )
 
-            ExitEnvironmentAction(id="sessionaction-2", environment_id=_ENV_ID).start(
+            ExitEnvironmentAction(id="sessionaction-2", environment_id=env_id).start(
                 session=session,
                 executor=Mock(),  # type: ignore[arg-type]
             )

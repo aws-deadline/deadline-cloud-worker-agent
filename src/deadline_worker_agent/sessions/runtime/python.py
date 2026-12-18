@@ -17,7 +17,7 @@ from . import (
     SessionRuntime,
     SessionRuntimeConfig,
 )
-from ._env_params import has_env_params
+from ._env_params import RUST_RUNTIME_REMEDY, has_env_params
 from ..._session_runtime_kind import SessionRuntimeKind
 
 if TYPE_CHECKING:
@@ -167,8 +167,7 @@ class PythonSessionRuntime(SessionRuntime):
             name = environment.get("name") if isinstance(environment, dict) else environment.name
             raise EnvironmentParametersUnsupportedError(
                 f"Environment {name!r} belongs to a job that uses the ENV_PARAMS extension, "
-                "which only the Rust session runtime implements. Run the worker with "
-                "--session-runtime rust."
+                f"which only the Rust session runtime implements. {RUST_RUNTIME_REMEDY}"
             )
         #
         # Parse the pre-resolved symbol table if the service provided one. The

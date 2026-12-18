@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from collections.abc import Generator, Iterable
 from concurrent.futures import wait
@@ -45,7 +46,10 @@ from deadline_worker_agent.api_models import (
     ManifestInfo,
 )
 from deadline_worker_agent.sessions import Session
-from deadline_worker_agent.sessions.runtime import SessionRuntime
+from deadline_worker_agent.sessions.runtime import (
+    EnvironmentParametersUnsupportedError,
+    SessionRuntime,
+)
 from deadline_worker_agent.sessions.runtime._abc import SessionRuntimeCrashError
 from deadline_worker_agent._session_runtime_kind import SessionRuntimeKind
 import deadline_worker_agent.sessions.session as session_mod
@@ -559,6 +563,129 @@ class TestSessionRuntimeKind:
 
         mock_create_runtime.assert_called_once()
         assert mock_create_runtime.call_args[0][0] == SessionRuntimeKind.PYTHON
+
+    @pytest.fixture
+    def env_params_python_session(
+        self,
+        asset_sync: MagicMock,
+        job_details: "JobDetails",
+        os_user: "SessionUser | None",
+        mock_runtime: MagicMock,
+        queue_id: str,
+        session_action_queue: MagicMock,
+        action_update_callback: MagicMock,
+        action_update_lock: MagicMock,
+        session_root_dir: Path,
+    ) -> Session:
+        return Session(
+            id="session-test-env-params",
+            asset_sync=asset_sync,
+            env=None,
+            job_details=dataclasses.replace(job_details, extensions=["ENV_PARAMS", "EXPR"]),
+            os_user=os_user,
+            queue=session_action_queue,
+            queue_id=queue_id,
+            job_id="job-1234",
+            action_update_callback=action_update_callback,
+            action_update_lock=action_update_lock,
+            session_root_dir=session_root_dir,
+            session_runtime_kind=SessionRuntimeKind.PYTHON,
+        )
+
+    def test_python_runtime_fails_the_enter_action_of_an_env_params_job(
+        self,
+        env_params_python_session: Session,
+        mock_runtime: MagicMock,
+        session_action_queue: MagicMock,
+        action_update_callback: MagicMock,
+    ) -> None:
+        """The refused enter fails its action, records no Environment, and the
+        session's other queued actions are cancelled."""
+        session = env_params_python_session
+        session_action_queue.dequeue.return_value = EnterEnvironmentAction(
+            id="sessionaction-1",
+            job_env_id="JOB:job-1234:queueenv-q:Conda",
+            details=MagicMock(),
+        )
+
+        session._start_action()
+
+        mock_runtime.enter_environment.assert_not_called()
+        assert session._active_envs == []
+        status = action_update_callback.call_args.args[0]
+        assert status.completed_status == "FAILED"
+        assert status.status.fail_message.startswith("The job uses the ENV_PARAMS extension")
+        session_action_queue.cancel_all.assert_called_once_with(
+            message="Error starting prior action sessionaction-1", ignore_env_exits=True
+        )
+
+    def test_python_runtime_runs_a_task_of_an_env_params_job(
+        self, env_params_python_session: Session, mock_runtime: MagicMock
+    ) -> None:
+        """A session of an ENV_PARAMS job that enters no Environment runs its Tasks."""
+        env_params_python_session.run_task(step_script=MagicMock(), task_parameter_values={})
+        mock_runtime.run_task.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("runtime_kind", "extensions", "refused"),
+        [
+            pytest.param(SessionRuntimeKind.PYTHON, ["ENV_PARAMS", "EXPR"], True, id="python"),
+            pytest.param(SessionRuntimeKind.RUST, ["ENV_PARAMS", "EXPR"], False, id="rust"),
+            pytest.param(SessionRuntimeKind.PYTHON, ["EXPR"], False, id="python-no-env-params"),
+            pytest.param(SessionRuntimeKind.PYTHON, None, False, id="python-field-absent"),
+        ],
+    )
+    def test_python_runtime_refuses_every_environment_of_an_env_params_job(
+        self,
+        runtime_kind: SessionRuntimeKind,
+        extensions: list[str] | None,
+        refused: bool,
+        asset_sync: MagicMock,
+        job_details: "JobDetails",
+        os_user: "SessionUser | None",
+        mock_runtime: MagicMock,
+        queue_id: str,
+        session_action_queue: MagicMock,
+        action_update_callback: MagicMock,
+        action_update_lock: MagicMock,
+        session_root_dir: Path,
+    ) -> None:
+        """On the Python runtime, entering any Environment of a job that declares
+        ENV_PARAMS is refused before the runtime runs it, so no Queue
+        Environment's onEnter runs ahead of the job's ENV_PARAMS Environment. The
+        session is still built, so a session that enters no Environment runs."""
+        session = Session(
+            id="session-test-env-params",
+            asset_sync=asset_sync,
+            env=None,
+            job_details=dataclasses.replace(job_details, extensions=extensions),
+            os_user=os_user,
+            queue=session_action_queue,
+            queue_id=queue_id,
+            job_id="job-1234",
+            action_update_callback=action_update_callback,
+            action_update_lock=action_update_lock,
+            session_root_dir=session_root_dir,
+            session_runtime_kind=runtime_kind,
+        )
+        environment = MagicMock()
+
+        if refused:
+            with pytest.raises(
+                EnvironmentParametersUnsupportedError,
+                match=r"^The job uses the ENV_PARAMS extension, which only the Rust session "
+                r"runtime implements\. Set session_runtime = \"rust\" in the \[worker\] section "
+                r"of worker\.toml, or run the worker with --session-runtime rust\.$",
+            ):
+                session.enter_environment(
+                    job_env_id="JOB:job-1234:queueenv-q:Conda", environment=environment
+                )
+            mock_runtime.enter_environment.assert_not_called()
+        else:
+            session.enter_environment(
+                job_env_id="JOB:job-1234:queueenv-q:Conda", environment=environment
+            )
+            mock_runtime.enter_environment.assert_called_once()
 
 
 class TestSessionRuntimeConstructionTelemetry:

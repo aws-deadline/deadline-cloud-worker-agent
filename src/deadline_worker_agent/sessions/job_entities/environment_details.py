@@ -65,8 +65,10 @@ class EnvironmentDetails:
         ):
             supported_extensions = resolve_supported_extensions(environment_details_data)
             if ENV_PARAMS_EXTENSION in supported_extensions:
-                # Validated by the Rust session runtime's native decode when the
-                # environment is entered (deserialize_step), not here.
+                # Kept as the service sent it: the pydantic model does not
+                # implement ENV_PARAMS. Job creation validated the template; the
+                # Rust session runtime decodes it when the environment is entered
+                # (deserialize_step), which checks its shape but not every rule.
                 environment = dict(environment_details_data["template"])
             else:
                 environment = parse_model(

@@ -83,7 +83,9 @@ class TestSplitEnvParams:
 
     def test_has_env_params(self) -> None:
         assert has_env_params(_table(_JOB_NAME, _FLAVOR))
-        assert not has_env_params(_table(_JOB_NAME, _RAW))
+        # The same entries split_env_params splits out, so a table carrying only
+        # Env.RawParam.* entries is refused by the Python runtime as well.
+        assert has_env_params(_table(_JOB_NAME, _RAW))
         assert not has_env_params(_table(_JOB_NAME))
         assert not has_env_params(None)
         assert not has_env_params("{not json")
@@ -131,6 +133,8 @@ class TestRustRuntimeEnvParams:
         parameters = kwargs["parameters"]
         assert isinstance(parameters, EnvironmentParameterValues)
         assert parameters.environment == "Tool"
+        # A placeholder for every Environment, Queue Environments included: the
+        # service doesn't say which document declared it (see _parse_env_param_values).
         assert parameters.document == Document.job_template()
         values = parameters.values.to_symtab()
         assert values.get("Flavor").item() == "red"
@@ -185,6 +189,18 @@ class TestRustRuntimeEnvParams:
         assert base.get("Job.Name").item() == "J"
         assert "Env" not in base
 
+    def test_enter_names_the_environment_when_its_body_cannot_be_decoded(
+        self, runtime_config: SessionRuntimeConfig, session: MagicMock
+    ) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"^The service sent Environment 'Tool' in a form this worker could not decode: ",
+        ):
+            RustSessionRuntime(runtime_config).enter_environment(
+                environment={"name": "Tool", "variables": {"F": 5}}
+            )
+        session.enter_environment.assert_not_called()
+
 
 class TestPythonRuntimeEnvParams:
     @pytest.fixture()
@@ -198,7 +214,9 @@ class TestPythonRuntimeEnvParams:
         with pytest.raises(
             EnvironmentParametersUnsupportedError,
             match="Environment 'Tool' belongs to a job that uses the ENV_PARAMS extension, "
-            "which only the Rust session runtime implements",
+            "which only the Rust session runtime implements. "
+            'Set session_runtime = "rust" in the \\[worker\\] section of worker.toml, '
+            "or run the worker with --session-runtime rust.",
         ):
             PythonSessionRuntime(runtime_config).enter_environment(environment=dict(_RAW_ENV))
         session.enter_environment.assert_not_called()
@@ -211,6 +229,17 @@ class TestPythonRuntimeEnvParams:
         with pytest.raises(EnvironmentParametersUnsupportedError, match="'Step'"):
             PythonSessionRuntime(runtime_config).enter_environment(
                 environment=environment, resolved_symbol_table_json=_table(_JOB_NAME, _FLAVOR)
+            )
+        session.enter_environment.assert_not_called()
+
+    def test_refuses_table_with_only_raw_params(
+        self, runtime_config: SessionRuntimeConfig, session: MagicMock
+    ) -> None:
+        environment = MagicMock()
+        environment.name = "Step"
+        with pytest.raises(EnvironmentParametersUnsupportedError, match="'Step'"):
+            PythonSessionRuntime(runtime_config).enter_environment(
+                environment=environment, resolved_symbol_table_json=_table(_JOB_NAME, _RAW)
             )
         session.enter_environment.assert_not_called()
 

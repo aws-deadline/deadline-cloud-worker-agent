@@ -23,6 +23,7 @@ from typing import Any
 __all__ = [
     "ENV_PARAM_PREFIX",
     "ENV_RAW_PARAM_PREFIX",
+    "RUST_RUNTIME_REMEDY",
     "SplitSymbolTable",
     "has_env_params",
     "split_env_params",
@@ -30,6 +31,12 @@ __all__ = [
 
 ENV_PARAM_PREFIX = "Env.Param."
 ENV_RAW_PARAM_PREFIX = "Env.RawParam."
+
+RUST_RUNTIME_REMEDY = (
+    'Set session_runtime = "rust" in the [worker] section of worker.toml, '
+    "or run the worker with --session-runtime rust."
+)
+"""What an operator does when the Python session runtime refuses an ENV_PARAMS job."""
 
 
 @dataclass(frozen=True)
@@ -70,11 +77,12 @@ def _is_env_param_entry(entry: dict[str, Any]) -> bool:
 
 
 def has_env_params(json_str: str | None) -> bool:
-    """True when the table carries at least one ``Env.Param.*`` entry."""
+    """True when the table carries at least one ``Env.Param.*`` or ``Env.RawParam.*`` entry.
+
+    The same entries ``split_env_params`` splits out.
+    """
     entries = _entries(json_str)
-    return entries is not None and any(
-        entry["name"].startswith(ENV_PARAM_PREFIX) for entry in entries
-    )
+    return entries is not None and any(_is_env_param_entry(entry) for entry in entries)
 
 
 def split_env_params(json_str: str | None) -> SplitSymbolTable:

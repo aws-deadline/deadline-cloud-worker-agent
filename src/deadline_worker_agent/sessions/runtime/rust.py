@@ -263,11 +263,22 @@ def _parse_env_param_values(
 ) -> Optional[EnvironmentParameterValues]:
     """Build the session's ENV_PARAMS values for *environment* from the split-out entries.
 
-    Returns None when the service served no ``Env.Param.*`` entries. The values
-    are tagged with the Job Template document. The session checks only that
-    they name the Environment being entered, and checks the values themselves
-    when it binds them, so a malformed value fails the enter with the
-    session's own message.
+    Returns None when the service served no ``Env.Param.*`` entries. Queue
+    Environments receive values the same way as the Job Template's own
+    Environments.
+
+    ``document`` is a placeholder: ``Document.job_template()`` for every
+    Environment, Queue Environments included. The entity ID says whether a Job
+    Template or a Queue Environment declared the Environment, but the service
+    does not send the document job creation recorded, whose attachment index
+    and label an equal ``Document`` needs. The session never reads it. It
+    reads ``environment``, which is the name of the Environment being entered,
+    so its name check always passes here, and it checks the form of each value
+    when it binds it, so a malformed value fails the enter with the session's
+    own message. Nothing checks the values against the Environment's parameter
+    definitions, which job creation already did. Don't read ``document`` from
+    these values or from ``Session.environment_parameters``, and compare two of
+    them with ``values_equal``, not ``==``, which also compares ``document``.
     """
     if json_str is None:
         return None
@@ -373,13 +384,21 @@ class RustSessionRuntime(SessionRuntime):
             if isinstance(environment, dict)
             else environment.model_dump(mode="json", by_alias=True, exclude_none=True)
         )
-        native_environment = deserialize_step(
-            {
-                "name": "Placeholder",
-                "script": {"actions": {"onRun": {"command": "true"}}},
-                "stepEnvironments": [environment_dict],
-            }
-        ).step_environments[0]
+        try:
+            native_environment = deserialize_step(
+                {
+                    "name": "Placeholder",
+                    "script": {"actions": {"onRun": {"command": "true"}}},
+                    "stepEnvironments": [environment_dict],
+                }
+            ).step_environments[0]
+        except ValueError as e:
+            # The decoder's message names the synthetic Step above and a column in
+            # its JSON, neither of which the user wrote, so name the Environment.
+            raise ValueError(
+                f"The service sent Environment {environment_dict.get('name')!r} in a form "
+                f"this worker could not decode: {e}"
+            ) from e
 
         # ENV_PARAMS: the service sends the Step's effective values for this
         # environment as Env.Param.<name> entries of its resolved table. The
