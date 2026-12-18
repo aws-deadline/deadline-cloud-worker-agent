@@ -19,6 +19,7 @@ the Step's effective values as ``Env.Param.<name>`` entries of the entity's
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shlex
@@ -274,5 +275,105 @@ class TestEnvParamsEndToEnd:
                     executor=Mock(),  # type: ignore[arg-type]
                 )
             assert not (out / "enter.txt").exists()
+        finally:
+            runtime.cleanup()
+
+
+def _config_with_rules(
+    session_root: Path, rules: list[PathMappingRule], callback: Any = None
+) -> SessionRuntimeConfig:
+    config = _config(session_root, ("ENV_PARAMS", "EXPR"))
+    changes: dict[str, Any] = {"path_mapping_rules": rules}
+    if callback is not None:
+        changes["action_callback"] = callback
+    return dataclasses.replace(config, **changes)
+
+
+def _rule(source: str, destination: str) -> PathMappingRule:
+    return PathMappingRule(
+        source_path_format=PathFormat.POSIX,
+        source_path=Path(source),
+        destination_path=Path(destination),
+    )
+
+
+class TestRustRuntimePathMappingRules:
+    """Path mapping rules the Rust session validates and orders, as the worker sees them."""
+
+    def test_invalid_rule_at_construction_is_refused(self, tmp_path: Path) -> None:
+        """The session refuses a relative source path; the scheduler fails that
+        session's actions with the message."""
+        with pytest.raises(SessionRuntimeError, match="must be an absolute POSIX path"):
+            RustSessionRuntime(
+                _config_with_rules(tmp_path / "sessions", [_rule("relative/src", "/local/dst")])
+            )
+
+    def test_invalid_added_rule_is_refused_and_keeps_the_rules(self, tmp_path: Path) -> None:
+        """A bad job attachment rule fails the action with the message, and the
+        session keeps mapping with the rules it had."""
+        out = tmp_path / "out"
+        out.mkdir()
+        runtime = RustSessionRuntime(
+            _config_with_rules(tmp_path / "sessions", [_rule("/mnt/src", "/local/dst")])
+        )
+        session: Any = _EnvOnlySession(runtime)
+        try:
+            with pytest.raises(
+                SessionRuntimeError, match="path mapping rule 1: source_path 'relative'"
+            ):
+                runtime.extend_path_mapping_rules([_rule("relative", "/local/ja")])
+            EnterEnvironmentAction(
+                id="sessionaction-1", job_env_id=_ENV_ID, details=_details(out, table=_TABLE)
+            ).start(session=session, executor=Mock())  # type: ignore[arg-type]
+            assert _wait(runtime) == ActionState.SUCCESS
+            assert (out / "enter.txt").read_text().split(":")[2] == "/local/dst/tools"
+        finally:
+            runtime.cleanup()
+
+    def test_added_rule_for_the_same_location_wins(self, tmp_path: Path) -> None:
+        """Between rules for the same source path the last one given applies, so a
+        job attachment rule added after the storage profile rules overrides them.
+        A PATH environment parameter shows it."""
+        out = tmp_path / "out"
+        out.mkdir()
+        runtime = RustSessionRuntime(
+            _config_with_rules(tmp_path / "sessions", [_rule("/mnt/src", "/local/storage")])
+        )
+        session: Any = _EnvOnlySession(runtime)
+        try:
+            runtime.extend_path_mapping_rules([_rule("/mnt/src", "/local/attachments")])
+            EnterEnvironmentAction(
+                id="sessionaction-1", job_env_id=_ENV_ID, details=_details(out, table=_TABLE)
+            ).start(session=session, executor=Mock())  # type: ignore[arg-type]
+            assert _wait(runtime) == ActionState.SUCCESS
+            assert (out / "enter.txt").read_text().split(":")[2:4] == [
+                "/local/attachments/tools",
+                "/mnt/src/tools",
+            ]
+        finally:
+            runtime.cleanup()
+
+    def test_create_job_only_keys_in_the_entity_body_are_ignored(self, tmp_path: Path) -> None:
+        """activation and exclusiveGroup only matter when a job is created. If
+        they arrive in the per-Step entity body, the worker's decode ignores
+        them and the Environment is entered as usual."""
+        out = tmp_path / "out"
+        out.mkdir()
+        details = _details(out, table=_TABLE)
+        assert isinstance(details.environment, dict)
+        details.environment["exclusiveGroup"] = "SoftwareProvider"
+        details.environment["activation"] = "BY_DEFAULT"
+
+        runtime = RustSessionRuntime(
+            _config_with_rules(tmp_path / "sessions", [_rule("/mnt/src", "/local/dst")])
+        )
+        session: Any = _EnvOnlySession(runtime)
+        try:
+            EnterEnvironmentAction(id="sessionaction-1", job_env_id=_ENV_ID, details=details).start(
+                session=session,
+                executor=Mock(),  # type: ignore[arg-type]
+            )
+            assert _wait(runtime) == ActionState.SUCCESS
+            assert (out / "enter.txt").read_text().startswith("red:2:/local/dst/tools")
         finally:
             runtime.cleanup()

@@ -559,8 +559,17 @@ class RustSessionRuntime(SessionRuntime):
 
     @convert_runtime_crashes
     def extend_path_mapping_rules(self, rules: list[PathMappingRule]) -> None:
-        # The Rust session exposes this as a public method and sorts the rules
-        # by source-path length internally, so no pre-sorting is needed here.
+        # The Rust session keeps the rules in the order given. The matching rule
+        # whose source path has the most path names applies, and between rules
+        # for the same location the one given last wins. So a job attachment
+        # rule added here overrides a storage profile rule from the session's
+        # construction for the same source path (the legacy Python session
+        # keeps the first one instead). That matches where the attachment
+        # files are: the download writes them under the session directory.
+        #
+        # A rule the session rejects (a relative source path, or one over the
+        # size limits) raises SessionRuntimeError and leaves the rules
+        # unchanged; the action that added it fails with the message.
         self._session.extend_path_mapping_rules(
             [_to_rust_path_mapping_rule(rule) for rule in rules]
         )
