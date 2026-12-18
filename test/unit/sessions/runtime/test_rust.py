@@ -276,9 +276,17 @@ class TestRustSessionRuntimeDelegation:
 
         mock_session_instance.enter_environment.assert_called_once()
         call_kwargs = mock_session_instance.enter_environment.call_args.kwargs
-        # Only these four kwargs reach the session: no step_name, no
-        # step_let_declarations.
-        assert set(call_kwargs) == {"environment", "identifier", "os_env_vars", "resolved_symtab"}
+        # Only these kwargs reach the session: no step_name, no
+        # step_let_declarations. An environment without ENV_PARAMS values gets
+        # parameters=None.
+        assert set(call_kwargs) == {
+            "environment",
+            "identifier",
+            "os_env_vars",
+            "resolved_symtab",
+            "parameters",
+        }
+        assert call_kwargs["parameters"] is None
         assert call_kwargs["identifier"] == "env-456"
         assert call_kwargs["os_env_vars"] == {"K": "V"}
         assert call_kwargs["resolved_symtab"] is None
