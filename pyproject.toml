@@ -18,9 +18,10 @@ dependencies = [
     # 0.12.0 or newer is required for `resolved_symtab` on the v0 Session's
     # enter_environment, exit_environment and run_task.
     #
-    # ENV_PARAMS needs openjd-model 0.16.0 (EnvironmentParameterValues, Document)
-    # and openjd-sessions 0.16.0, the release that requires it, whose v1
-    # Session.enter_environment takes `parameters`. Neither is on PyPI yet.
+    # ENV_PARAMS needs openjd-model 0.16.0 and openjd-sessions 0.16.0, the
+    # release that requires it, whose v1 Session.enter_environment takes the
+    # values as Env.RawParam.* / Env.Param.* entries of `resolved_symtab`.
+    # Neither is on PyPI yet.
     # Until they are, build both wheels from source and install with them:
     #   SETUPTOOLS_SCM_PRETEND_VERSION=0.16.0 pip wheel --no-deps -w <dir> \
     #     <openjd-model-for-python checkout> <openjd-sessions-for-python checkout>

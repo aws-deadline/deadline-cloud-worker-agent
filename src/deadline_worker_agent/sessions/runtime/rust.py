@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from openjd._openjd_rs import deserialize_step
 from openjd.expr import PathFormat, PathMappingRule as RustPathMappingRule, SerializedSymbolTable
-from openjd.model._v1.job import Document, EnvironmentParameterValues
 from openjd.model._v1.types import (
     JobParameterType,
     JobParameterValue,
@@ -46,7 +45,6 @@ from deadline_worker_agent.file_system_operations import (
 
 from . import SessionRuntime, SessionRuntimeConfig
 from ._abc import RawEnvironment, ResolvedSymbolTableError, convert_runtime_crashes
-from ._env_params import split_env_params
 from ..._session_runtime_kind import SessionRuntimeKind
 
 if TYPE_CHECKING:
@@ -258,37 +256,6 @@ def _parse_resolved_symtab(json_str: str | None) -> Any:
         ) from e
 
 
-def _parse_env_param_values(
-    json_str: str | None, *, environment: str
-) -> Optional[EnvironmentParameterValues]:
-    """Build the session's ENV_PARAMS values for *environment* from the split-out entries.
-
-    Returns None when the service served no ``Env.Param.*`` entries. Queue
-    Environments receive values the same way as the Job Template's own
-    Environments.
-
-    ``document`` is a placeholder: ``Document.job_template()`` for every
-    Environment, Queue Environments included. The entity ID says whether a Job
-    Template or a Queue Environment declared the Environment, but the service
-    does not send the document job creation recorded, whose attachment index
-    and label an equal ``Document`` needs. The session never reads it. It
-    reads ``environment``, which is the name of the Environment being entered,
-    so its name check always passes here, and it checks the form of each value
-    when it binds it, so a malformed value fails the enter with the session's
-    own message. Nothing checks the values against the Environment's parameter
-    definitions, which job creation already did. Don't read ``document`` from
-    these values or from ``Session.environment_parameters``, and compare two of
-    them with ``values_equal``, not ``==``, which also compares ``document``.
-    """
-    if json_str is None:
-        return None
-    return EnvironmentParameterValues(
-        document=Document.job_template(),
-        environment=environment,
-        values=SerializedSymbolTable.from_json_str(json_str),
-    )
-
-
 class RustSessionRuntime(SessionRuntime):
     """SessionRuntime backed by openjd.sessions._v1 (Rust implementation)."""
 
@@ -400,18 +367,13 @@ class RustSessionRuntime(SessionRuntime):
                 f"this worker could not decode: {e}"
             ) from e
 
-        # ENV_PARAMS: the service sends the Step's effective values for this
-        # environment as Env.Param.<name> entries of its resolved table. The
-        # session takes them as `parameters` and binds Env.Param.* (PATH
-        # path-mapped) and Env.RawParam.* itself, so split them out of the
-        # table it seeds the action with.
-        split = split_env_params(resolved_symbol_table_json)
-
         # Parse the pre-resolved symbol table if the service provided one.
-        resolved_symtab = _parse_resolved_symtab(split.base_json)
-        parameters = _parse_env_param_values(
-            split.env_param_values_json, environment=native_environment.name
-        )
+        # ENV_PARAMS: the service sends the Step's effective values for this
+        # environment in this table, as Env.RawParam.<name> for every value
+        # and Env.Param.<name> for every value that isn't a PATH or LIST[PATH].
+        # The session takes them from the table and path-maps Env.Param.<name>
+        # of a PATH value itself, so the table goes to it unchanged.
+        resolved_symtab = _parse_resolved_symtab(resolved_symbol_table_json)
 
         # step_name is a Python-session input; the Rust session receives
         # equivalent step context via resolved_symtab.
@@ -420,7 +382,6 @@ class RustSessionRuntime(SessionRuntime):
             identifier=identifier,
             os_env_vars=os_env_vars,
             resolved_symtab=resolved_symtab,
-            parameters=parameters,
         )
 
     @convert_runtime_crashes
@@ -438,12 +399,10 @@ class RustSessionRuntime(SessionRuntime):
         # would never run. See the Python adapter's copy for the full reasoning;
         # the two are kept in lockstep on purpose.
         #
-        # The session kept the environment's ENV_PARAMS values from enter and
-        # binds them for onExit, so only the base table is passed here.
+        # The session binds the ENV_PARAMS values the environment was entered
+        # with for onExit, and ignores the table's Env.* entries.
         try:
-            resolved_symtab = _parse_resolved_symtab(
-                split_env_params(resolved_symbol_table_json).base_json
-            )
+            resolved_symtab = _parse_resolved_symtab(resolved_symbol_table_json)
         except ResolvedSymbolTableError:
             resolved_symtab = None
 

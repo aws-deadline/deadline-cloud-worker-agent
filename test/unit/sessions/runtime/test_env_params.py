@@ -14,7 +14,6 @@ from typing import Any, Generator
 from unittest.mock import MagicMock, patch
 
 import pytest
-from openjd.model._v1.job import Document, EnvironmentParameterValues
 from openjd.model._v1.types import ModelExtension
 
 from deadline_worker_agent.sessions._extensions import (
@@ -29,7 +28,7 @@ from deadline_worker_agent.sessions.runtime import (
 )
 from deadline_worker_agent.sessions.runtime import python as python_module
 from deadline_worker_agent.sessions.runtime import rust as rust_module
-from deadline_worker_agent.sessions.runtime._env_params import has_env_params, split_env_params
+from deadline_worker_agent.sessions.runtime._env_params import has_env_params
 from deadline_worker_agent.sessions.runtime.python import PythonSessionRuntime
 from deadline_worker_agent.sessions.runtime.rust import RustSessionRuntime
 
@@ -43,52 +42,28 @@ def _table(*entries: dict[str, str]) -> str:
     return json.dumps(list(entries))
 
 
-class TestSplitEnvParams:
-    def test_none_passes_through(self) -> None:
-        split = split_env_params(None)
-        assert split.base_json is None
-        assert split.env_param_values_json is None
-
-    def test_table_without_env_params_is_returned_unchanged(self) -> None:
-        table = _table(_JOB_NAME)
-        split = split_env_params(table)
-        assert split.base_json is table
-        assert split.env_param_values_json is None
-
-    def test_env_params_are_split_out_with_bare_names(self) -> None:
-        split = split_env_params(_table(_JOB_NAME, _FLAVOR, _COUNT))
-        assert json.loads(split.base_json or "") == [_JOB_NAME]
-        assert json.loads(split.env_param_values_json or "") == [
-            {"name": "Flavor", "type": "string", "value": "red"},
-            {"name": "Count", "type": "int", "value": "2"},
-        ]
-
-    def test_raw_params_are_dropped_because_the_session_derives_them(self) -> None:
-        split = split_env_params(_table(_JOB_NAME, _FLAVOR, _RAW))
-        assert json.loads(split.base_json or "") == [_JOB_NAME]
-        assert [e["name"] for e in json.loads(split.env_param_values_json or "")] == ["Flavor"]
-
-    def test_raw_params_only_leaves_no_values(self) -> None:
-        split = split_env_params(_table(_JOB_NAME, _RAW))
-        assert json.loads(split.base_json or "") == [_JOB_NAME]
-        assert split.env_param_values_json is None
-
-    @pytest.mark.parametrize("table", ["{not json", '{"a": 1}', "[1, 2]", '[{"type": "int"}]'])
-    def test_malformed_table_passes_through_for_the_normal_parse_to_report(
-        self, table: str
-    ) -> None:
-        split = split_env_params(table)
-        assert split.base_json == table
-        assert split.env_param_values_json is None
-
-    def test_has_env_params(self) -> None:
+class TestHasEnvParams:
+    def test_either_prefix_is_detected(self) -> None:
         assert has_env_params(_table(_JOB_NAME, _FLAVOR))
-        # The same entries split_env_params splits out, so a table carrying only
-        # Env.RawParam.* entries is refused by the Python runtime as well.
+        # A PATH value is sent under Env.RawParam only, so a table carrying
+        # only Env.RawParam.* entries is refused by the Python runtime as well.
         assert has_env_params(_table(_JOB_NAME, _RAW))
-        assert not has_env_params(_table(_JOB_NAME))
-        assert not has_env_params(None)
-        assert not has_env_params("{not json")
+
+    @pytest.mark.parametrize(
+        "table",
+        [
+            None,
+            _table(_JOB_NAME),
+            _table({"name": "Env.Other", "type": "int", "value": "1"}),
+            _table({"name": "Param.Flavor", "type": "string", "value": "red"}),
+            "{not json",
+            '{"a": 1}',
+            "[1, 2]",
+            '[{"type": "int"}]',
+        ],
+    )
+    def test_other_and_malformed_tables_have_none(self, table: str | None) -> None:
+        assert not has_env_params(table)
 
 
 @pytest.fixture()
@@ -115,35 +90,28 @@ class TestRustRuntimeEnvParams:
         with patch.object(rust_module, "OpenJDRustSession", autospec=True) as mock_cls:
             yield mock_cls.return_value
 
-    def test_enter_passes_env_param_values_and_base_table(
+    def test_enter_passes_the_table_unchanged(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
+        # The session takes the Env.* entries from the table and path-maps
+        # Env.Param of a PATH value itself.
+        table = _table(_COUNT, _FLAVOR, _RAW, _JOB_NAME)
         RustSessionRuntime(runtime_config).enter_environment(
             environment=dict(_RAW_ENV),
             identifier="JOB:job-1:Tool@step-1",
-            resolved_symbol_table_json=_table(_JOB_NAME, _FLAVOR, _COUNT),
+            resolved_symbol_table_json=table,
         )
 
         kwargs = session.enter_environment.call_args.kwargs
+        assert set(kwargs) == {"environment", "identifier", "os_env_vars", "resolved_symtab"}
         assert kwargs["environment"].name == "Tool"
         assert kwargs["identifier"] == "JOB:job-1:Tool@step-1"
-        base = kwargs["resolved_symtab"].to_symtab()
-        assert base.get("Job.Name").item() == "J"
-        assert "Env" not in base
-        parameters = kwargs["parameters"]
-        assert isinstance(parameters, EnvironmentParameterValues)
-        assert parameters.environment == "Tool"
-        # A placeholder for every Environment, Queue Environments included: the
-        # service doesn't say which document declared it (see _parse_env_param_values).
-        assert parameters.document == Document.job_template()
-        values = parameters.values.to_symtab()
-        assert values.get("Flavor").item() == "red"
-        assert values.get("Count").item() == 2
+        assert json.loads(kwargs["resolved_symtab"].to_json_str()) == json.loads(table)
 
     def test_enter_accepts_pydantic_environment_with_env_params(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
-        """An environment parsed by pydantic still gets its values bound."""
+        """An environment parsed by pydantic still gets its table."""
         environment = EnvironmentDetails.from_boto(
             {
                 "jobId": "job-1",
@@ -158,36 +126,24 @@ class TestRustRuntimeEnvParams:
         RustSessionRuntime(runtime_config).enter_environment(
             environment=environment,
             identifier="JOB:job-1:Tool@step-1",
-            resolved_symbol_table_json=_table(_FLAVOR),
+            resolved_symbol_table_json=_table(_FLAVOR, _RAW),
         )
 
-        assert session.enter_environment.call_args.kwargs["parameters"].environment == "Tool"
+        table = session.enter_environment.call_args.kwargs["resolved_symtab"]
+        assert json.loads(table.to_json_str()) == [_FLAVOR, _RAW]
 
-    @pytest.mark.parametrize("identifier", [None, "STEP:step-1:Plain", "JOB:job-1:Plain"])
-    def test_enter_without_env_params_passes_no_parameters(
-        self, runtime_config: SessionRuntimeConfig, session: MagicMock, identifier: str | None
-    ) -> None:
-        RustSessionRuntime(runtime_config).enter_environment(
-            environment={"name": "Plain", "variables": {"A": "b"}},
-            identifier=identifier,
-            resolved_symbol_table_json=_table(_JOB_NAME),
-        )
-
-        kwargs = session.enter_environment.call_args.kwargs
-        assert kwargs["parameters"] is None
-        assert kwargs["resolved_symtab"].to_symtab().get("Job.Name").item() == "J"
-
-    def test_exit_strips_env_params_from_the_table(
+    def test_exit_passes_the_table_unchanged(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
+        # The session binds the values the environment was entered with for
+        # onExit, and ignores these entries of the exit table.
+        table = _table(_FLAVOR, _RAW, _JOB_NAME)
         RustSessionRuntime(runtime_config).exit_environment(
-            identifier="JOB:job-1:Tool@step-1",
-            resolved_symbol_table_json=_table(_JOB_NAME, _FLAVOR),
+            identifier="JOB:job-1:Tool@step-1", resolved_symbol_table_json=table
         )
 
-        base = session.exit_environment.call_args.kwargs["resolved_symtab"].to_symtab()
-        assert base.get("Job.Name").item() == "J"
-        assert "Env" not in base
+        exited = session.exit_environment.call_args.kwargs["resolved_symtab"]
+        assert json.loads(exited.to_json_str()) == json.loads(table)
 
     def test_enter_names_the_environment_when_its_body_cannot_be_decoded(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock

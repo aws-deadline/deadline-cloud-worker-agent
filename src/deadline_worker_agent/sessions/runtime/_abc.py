@@ -144,9 +144,10 @@ class SessionRuntime(ABC):
         resolve; a runtime that never lifts ignores them.
 
         ``environment`` is a ``RawEnvironment`` for jobs that declare ENV_PARAMS.
-        Such an environment's effective parameter values arrive as
-        ``Env.Param.<name>`` entries in ``resolved_symbol_table_json``. A runtime
-        that cannot bind them raises EnvironmentParametersUnsupportedError.
+        Such an environment's effective parameter values arrive in
+        ``resolved_symbol_table_json``, as ``Env.RawParam.<name>`` for every value
+        and ``Env.Param.<name>`` for every value that is not a PATH or LIST[PATH].
+        A runtime that cannot bind them raises EnvironmentParametersUnsupportedError.
         """
         ...
 

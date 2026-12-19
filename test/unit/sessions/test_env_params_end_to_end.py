@@ -13,8 +13,11 @@ Job Environment --
       -> openjd.sessions._v1.Session      (real Rust session, real subprocess)
 
 -- and asserts on the files the environment's actions wrote. The payload carries
-the Step's effective values as ``Env.Param.<name>`` entries of the entity's
-``resolvedSymbolTable``.
+the Step's effective values in the entity's ``resolvedSymbolTable``:
+``Env.RawParam.<name>`` for every value and ``Env.Param.<name>`` for every
+value that is not a PATH or LIST[PATH]. The worker passes the table to the
+session unchanged, and the session binds ``Env.Param.<name>`` of a PATH value
+path-mapped.
 """
 
 from __future__ import annotations
@@ -100,7 +103,7 @@ def _write(path: Path, text: str) -> dict[str, Any]:
 def _details(
     out: Path,
     *,
-    table: list[dict[str, str]],
+    table: list[dict[str, Any]],
     env_id: str = _ENV_ID,
     with_definitions: bool = True,
 ) -> EnvironmentDetails:
@@ -115,6 +118,7 @@ def _details(
             {"name": "Flavor", "type": "STRING"},
             {"name": "Count", "type": "INT"},
             {"name": "Dir", "type": "PATH"},
+            {"name": "Dirs", "type": "LIST[PATH]"},
         ],
         "variables": {"TOOL_FLAVOR": "{{Env.Param.Flavor}}", "TOOL_COUNT": "{{Env.Param.Count}}"},
         "script": {
@@ -122,7 +126,8 @@ def _details(
                 "onEnter": _write(
                     out / "enter.txt",
                     "{{Env.Param.Flavor}}:{{Env.Param.Count}}:{{Env.Param.Dir}}:"
-                    "{{Env.RawParam.Dir}}:{{Job.Name}}",
+                    '{{Env.RawParam.Dir}}:{{Job.Name}}:{{Env.Param.Dirs.join(",")}}:'
+                    '{{Env.RawParam.Dirs.join(",")}}:{{Env.RawParam.Count}}',
                 ),
                 "onExit": _write(out / "exit.txt", "{{Env.Param.Flavor}}:{{Env.Param.Count}}"),
             }
@@ -141,12 +146,23 @@ def _details(
     return EnvironmentDetails.from_boto(payload)
 
 
-_TABLE = [
-    {"name": "Job.Name", "type": "string", "value": "env_params_check"},
-    {"name": "Env.Param.Flavor", "type": "string", "value": "red"},
+# The form the service sends, which openjd-model's
+# EnvironmentParameterValues.environment_symbol_table also writes: Env.RawParam
+# for every value, Env.Param for every value but a PATH or LIST[PATH], which is
+# a string or list[string] under Env.RawParam only.
+_TABLE: list[dict[str, Any]] = [
     {"name": "Env.Param.Count", "type": "int", "value": "2"},
-    {"name": "Env.Param.Dir", "type": "path", "value": "/mnt/src/tools"},
+    {"name": "Env.Param.Flavor", "type": "string", "value": "red"},
+    {"name": "Env.RawParam.Count", "type": "int", "value": "2"},
+    {"name": "Env.RawParam.Dir", "type": "string", "value": "/mnt/src/tools"},
+    {"name": "Env.RawParam.Dirs", "type": "list[string]", "value": ["/mnt/src/a", "/other/b"]},
+    {"name": "Env.RawParam.Flavor", "type": "string", "value": "red"},
+    {"name": "Job.Name", "type": "string", "value": "env_params_check"},
 ]
+_ENTERED = (
+    "red:2:/local/dst/tools:/mnt/src/tools:env_params_check:/local/dst/a,/other/b:"
+    "/mnt/src/a,/other/b:2"
+)
 
 
 def _config(session_root: Path, extensions: tuple[str, ...]) -> SessionRuntimeConfig:
@@ -193,8 +209,8 @@ class TestEnvParamsEndToEnd:
     def test_rust_runtime_binds_env_params_on_enter_and_exit(
         self, tmp_path: Path, env_id: str, with_definitions: bool
     ) -> None:
-        """Env.Param.* resolves from the served table in onEnter (PATH mapped,
-        RawParam unmapped) and again in onExit, without the exit action carrying
+        """Env.Param.* resolves from the served table in onEnter (PATH and each
+        LIST[PATH] element mapped, RawParam unmapped) and again in onExit, without the exit action carrying
         the values: the session keeps them from enter. A Queue Environment's
         values arrive the same way, and the body the service sends, without
         its parameter definitions, enters the same."""
@@ -212,9 +228,7 @@ class TestEnvParamsEndToEnd:
                 executor=Mock(),  # type: ignore[arg-type]
             )
             assert _wait(runtime) == ActionState.SUCCESS
-            assert (out / "enter.txt").read_text() == (
-                "red:2:/local/dst/tools:/mnt/src/tools:env_params_check"
-            )
+            assert (out / "enter.txt").read_text() == _ENTERED
 
             ExitEnvironmentAction(id="sessionaction-2", environment_id=env_id).start(
                 session=session,
@@ -229,15 +243,19 @@ class TestEnvParamsEndToEnd:
         "exit_entries",
         [
             pytest.param(None, id="enter-table"),
-            pytest.param([_TABLE[0]], id="no-env-params"),
+            pytest.param([_TABLE[-1]], id="no-env-params"),
             pytest.param(
-                [_TABLE[0], {"name": "Env.Param.Flavor", "type": "string", "value": "blue"}],
+                [
+                    {"name": "Env.Param.Flavor", "type": "string", "value": "blue"},
+                    {"name": "Env.RawParam.Flavor", "type": "string", "value": "blue"},
+                    _TABLE[-1],
+                ],
                 id="other-values",
             ),
         ],
     )
     def test_exit_binds_the_values_from_enter(
-        self, tmp_path: Path, exit_entries: list[dict[str, str]] | None
+        self, tmp_path: Path, exit_entries: list[dict[str, Any]] | None
     ) -> None:
         """onExit sees the values given on enter, whatever the exit table carries."""
         out = tmp_path / "out"
@@ -260,25 +278,52 @@ class TestEnvParamsEndToEnd:
         finally:
             runtime.cleanup()
 
-    def test_rust_runtime_refuses_values_the_session_cannot_bind(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("replaced", "message"),
+        [
+            pytest.param(
+                [
+                    {"name": "Env.Param.Count", "type": "int", "value": "two"},
+                    {"name": "Env.RawParam.Count", "type": "int", "value": "two"},
+                ],
+                "Environment 'Tool': invalid Environment parameter values: "
+                "'Env.RawParam.Count': Cannot convert 'two' to int: invalid digit found in "
+                "string.",
+                id="value-not-of-its-type",
+            ),
+            pytest.param(
+                # The form an earlier service sent: a PATH value as Env.Param typed
+                # path, which only the session may map.
+                [
+                    {"name": "Env.Param.Dir", "type": "path", "value": "/mnt/src/tools"},
+                    {"name": "Env.RawParam.Dir", "type": "string", "value": "/mnt/src/tools"},
+                ],
+                "Environment 'Tool': invalid Environment parameter values: 'Env.Param.Dir' has "
+                "type 'path'; a PATH or LIST[PATH] value is sent only as 'Env.RawParam.Dir', a "
+                "string or a list[string], and the Session path-maps it.",
+                id="param-typed-path",
+            ),
+        ],
+    )
+    def test_rust_runtime_refuses_values_the_session_cannot_bind(
+        self, tmp_path: Path, replaced: list[dict[str, Any]], message: str
+    ) -> None:
         """A value the session cannot bind fails the enter with the session's message
         before anything runs."""
         out = tmp_path / "out"
         out.mkdir()
-        table = [*_TABLE[:2], {"name": "Env.Param.Count", "type": "int", "value": "two"}]
+        names = {entry["name"] for entry in replaced}
+        table = [entry for entry in _TABLE if entry["name"] not in names] + replaced
         runtime = RustSessionRuntime(_config(tmp_path / "sessions", ("ENV_PARAMS", "EXPR")))
         try:
-            with pytest.raises(
-                SessionRuntimeError,
-                match="Environment 'Tool': invalid Environment parameter values: "
-                "parameter 'Count'.*Cannot convert 'two' to int",
-            ):
+            with pytest.raises(SessionRuntimeError) as excinfo:
                 EnterEnvironmentAction(
                     id="sessionaction-1", job_env_id=_ENV_ID, details=_details(out, table=table)
                 ).start(
                     session=cast(Any, _EnvOnlySession(runtime)),
                     executor=Mock(),  # type: ignore[arg-type]
                 )
+            assert str(excinfo.value) == message
             assert not (out / "enter.txt").exists()
         finally:
             runtime.cleanup()
@@ -401,6 +446,6 @@ class TestRustRuntimePathMappingRules:
                 executor=Mock(),  # type: ignore[arg-type]
             )
             assert _wait(runtime) == ActionState.SUCCESS
-            assert (out / "enter.txt").read_text().startswith("red:2:/local/dst/tools")
+            assert (out / "enter.txt").read_text() == _ENTERED
         finally:
             runtime.cleanup()
