@@ -73,8 +73,8 @@ class EnvironmentParametersUnsupportedError(Exception):
     """The selected session runtime cannot enter an ENV_PARAMS environment.
 
     ENV_PARAMS (OpenJD RFC 0010) is implemented only by openjd-rs, so only the
-    Rust session runtime can bind ``Env.Param.*`` values. On the Python
-    runtime, the worker's Session raises this when asked to enter any
+    Rust session runtime can bind ``Env.Param.*`` / ``Env.RawParam.*`` values.
+    On the Python runtime, the worker's Session raises this when asked to enter any
     Environment of a job that declares ENV_PARAMS, and the Python runtime
     raises it for an ENV_PARAMS Environment, before anything runs. The enter
     action fails with a clear cause instead of an "undefined symbol" error from

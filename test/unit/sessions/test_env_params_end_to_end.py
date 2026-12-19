@@ -210,8 +210,9 @@ class TestEnvParamsEndToEnd:
         self, tmp_path: Path, env_id: str, with_definitions: bool
     ) -> None:
         """Env.Param.* resolves from the served table in onEnter (PATH and each
-        LIST[PATH] element mapped, RawParam unmapped) and again in onExit, without the exit action carrying
-        the values: the session keeps them from enter. A Queue Environment's
+        LIST[PATH] element mapped, RawParam unmapped) and again in onExit,
+        without the exit action carrying the values: the session keeps them
+        from enter. A Queue Environment's
         values arrive the same way, and the body the service sends, without
         its parameter definitions, enters the same."""
         out = tmp_path / "out"
@@ -252,17 +253,24 @@ class TestEnvParamsEndToEnd:
                 ],
                 id="other-values",
             ),
+            # An exit table the worker can't parse falls back to the enter table.
+            pytest.param("{not json", id="unparseable"),
         ],
     )
     def test_exit_binds_the_values_from_enter(
-        self, tmp_path: Path, exit_entries: list[dict[str, Any]] | None
+        self, tmp_path: Path, exit_entries: list[dict[str, Any]] | str | None
     ) -> None:
         """onExit sees the values given on enter, whatever the exit table carries."""
         out = tmp_path / "out"
         out.mkdir()
         runtime = RustSessionRuntime(_config(tmp_path / "sessions", ("ENV_PARAMS", "EXPR")))
         session: Any = _EnvOnlySession(
-            runtime, exit_table=None if exit_entries is None else json.dumps(exit_entries)
+            runtime,
+            exit_table=(
+                exit_entries
+                if exit_entries is None or isinstance(exit_entries, str)
+                else json.dumps(exit_entries)
+            ),
         )
         try:
             EnterEnvironmentAction(
@@ -279,41 +287,59 @@ class TestEnvParamsEndToEnd:
             runtime.cleanup()
 
     @pytest.mark.parametrize(
-        ("replaced", "message"),
+        ("removed", "added", "message"),
         [
             pytest.param(
+                {"Env.Param.Count", "Env.RawParam.Count"},
                 [
                     {"name": "Env.Param.Count", "type": "int", "value": "two"},
                     {"name": "Env.RawParam.Count", "type": "int", "value": "two"},
                 ],
-                "Environment 'Tool': invalid Environment parameter values: "
-                "'Env.RawParam.Count': Cannot convert 'two' to int: invalid digit found in "
-                "string.",
+                "'Env.RawParam.Count': Cannot convert 'two' to int: invalid digit found in string.",
                 id="value-not-of-its-type",
             ),
             pytest.param(
                 # The form an earlier service sent: a PATH value as Env.Param typed
                 # path, which only the session may map.
-                [
-                    {"name": "Env.Param.Dir", "type": "path", "value": "/mnt/src/tools"},
-                    {"name": "Env.RawParam.Dir", "type": "string", "value": "/mnt/src/tools"},
-                ],
-                "Environment 'Tool': invalid Environment parameter values: 'Env.Param.Dir' has "
-                "type 'path'; a PATH or LIST[PATH] value is sent only as 'Env.RawParam.Dir', a "
-                "string or a list[string], and the Session path-maps it.",
+                set(),
+                [{"name": "Env.Param.Dir", "type": "path", "value": "/mnt/src/tools"}],
+                "'Env.Param.Dir' has type 'path'; a PATH or LIST[PATH] value is sent only as "
+                "'Env.RawParam.Dir', a string or a list[string], and the Session path-maps it.",
                 id="param-typed-path",
+            ),
+            pytest.param(
+                set(),
+                [{"name": "Env.Param.Dirs", "type": "list[path]", "value": ["/mnt/src/a"]}],
+                "'Env.Param.Dirs' has type 'list[path]'; a PATH or LIST[PATH] value is sent "
+                "only as 'Env.RawParam.Dirs', a string or a list[string], and the Session "
+                "path-maps it.",
+                id="param-typed-list-path",
+            ),
+            pytest.param(
+                {"Env.Param.Count"},
+                [],
+                "'Env.RawParam.Count' has type 'int' and there is no 'Env.Param.Count'; only a "
+                "PATH value (a string) or a LIST[PATH] value (a list[string]) is sent without "
+                "its Env.Param name.",
+                id="non-path-raw-only",
+            ),
+            pytest.param(
+                # The form an earlier service sent: Env.Param only.
+                {"Env.RawParam.Count"},
+                [],
+                "'Env.Param.Count' has no 'Env.RawParam.Count'.",
+                id="param-without-raw",
             ),
         ],
     )
     def test_rust_runtime_refuses_values_the_session_cannot_bind(
-        self, tmp_path: Path, replaced: list[dict[str, Any]], message: str
+        self, tmp_path: Path, removed: set[str], added: list[dict[str, Any]], message: str
     ) -> None:
         """A value the session cannot bind fails the enter with the session's message
         before anything runs."""
         out = tmp_path / "out"
         out.mkdir()
-        names = {entry["name"] for entry in replaced}
-        table = [entry for entry in _TABLE if entry["name"] not in names] + replaced
+        table = [entry for entry in _TABLE if entry["name"] not in removed] + added
         runtime = RustSessionRuntime(_config(tmp_path / "sessions", ("ENV_PARAMS", "EXPR")))
         try:
             with pytest.raises(SessionRuntimeError) as excinfo:
@@ -323,7 +349,9 @@ class TestEnvParamsEndToEnd:
                     session=cast(Any, _EnvOnlySession(runtime)),
                     executor=Mock(),  # type: ignore[arg-type]
                 )
-            assert str(excinfo.value) == message
+            assert str(excinfo.value) == (
+                "Environment 'Tool': invalid Environment parameter values: " + message
+            )
             assert not (out / "enter.txt").exists()
         finally:
             runtime.cleanup()
