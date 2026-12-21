@@ -15,8 +15,8 @@ Job Environment --
 -- and asserts on the files the environment's actions wrote. The payload carries
 the Step's effective values in the entity's ``resolvedSymbolTable``:
 ``Env.RawParam.<name>`` for every value and ``Env.Param.<name>`` for every
-value that is not a PATH or LIST[PATH]. The worker passes the table to the
-session unchanged, and the session binds ``Env.Param.<name>`` of a PATH value
+value that is not a PATH or LIST[PATH]. The worker passes the symbol table to
+the session unchanged, and the session binds ``Env.Param.<name>`` of a PATH value
 path-mapped.
 """
 
@@ -84,8 +84,9 @@ class _EnvOnlySession:
     def exit_environment(
         self, *, job_env_id: str, resolved_symbol_table_json: str | None = None, **kwargs: Any
     ) -> None:
-        # As Session.exit_environment: the exit action's own table, else the
-        # enter-time one. ``exit_table`` stands in for the exit action's table.
+        # As Session.exit_environment: the exit action's own symbol table, else
+        # the enter-time one. ``exit_table`` stands in for the exit action's
+        # symbol table.
         assert self._session_env_id is not None
         table = self._exit_table or resolved_symbol_table_json or self._enter_table
         self._runtime.exit_environment(
@@ -209,7 +210,7 @@ class TestEnvParamsEndToEnd:
     def test_rust_runtime_binds_env_params_on_enter_and_exit(
         self, tmp_path: Path, env_id: str, with_definitions: bool
     ) -> None:
-        """Env.Param.* resolves from the served table in onEnter (PATH and each
+        """Env.Param.* resolves from the served symbol table in onEnter (PATH and each
         LIST[PATH] element mapped, RawParam unmapped) and again in onExit,
         without the exit action carrying the values: the session keeps them
         from enter. A Queue Environment's
@@ -243,7 +244,7 @@ class TestEnvParamsEndToEnd:
     @pytest.mark.parametrize(
         "exit_entries",
         [
-            pytest.param(None, id="enter-table"),
+            pytest.param(None, id="enter-symbol-table"),
             pytest.param([_TABLE[-1]], id="no-env-params"),
             pytest.param(
                 [
@@ -253,14 +254,15 @@ class TestEnvParamsEndToEnd:
                 ],
                 id="other-values",
             ),
-            # An exit table the worker can't parse falls back to the enter table.
+            # An exit symbol table the worker can't parse falls back to the enter
+            # symbol table.
             pytest.param("{not json", id="unparseable"),
         ],
     )
     def test_exit_binds_the_values_from_enter(
         self, tmp_path: Path, exit_entries: list[dict[str, Any]] | str | None
     ) -> None:
-        """onExit sees the values given on enter, whatever the exit table carries."""
+        """onExit sees the values given on enter, whatever the exit symbol table carries."""
         out = tmp_path / "out"
         out.mkdir()
         runtime = RustSessionRuntime(_config(tmp_path / "sessions", ("ENV_PARAMS", "EXPR")))

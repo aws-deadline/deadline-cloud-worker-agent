@@ -6,9 +6,9 @@ The service sends the effective environment parameter values that a Step
 supplies to a Job Environment inside that environment entity's
 ``resolvedSymbolTable``: ``Env.RawParam.<name>`` for every value and
 ``Env.Param.<name>`` for every value that is not a PATH or LIST[PATH] (PATH
-values unmapped). openjd-sessions takes them from that table itself and binds
-``Env.Param.<name>`` of a PATH value path-mapped, so the Rust runtime passes
-the table to it unchanged. This module only detects the entries.
+values unmapped). openjd-sessions takes them from that symbol table itself and
+binds ``Env.Param.<name>`` of a PATH value path-mapped, so the Rust runtime
+passes the symbol table to it unchanged. This module only detects the entries.
 
 Pure Python on purpose: the Python session runtime uses it to detect (and
 refuse) ENV_PARAMS environments, and must not load the native extension at
@@ -38,9 +38,9 @@ RUST_RUNTIME_REMEDY = (
 
 
 def _entries(json_str: str | None) -> list[dict[str, Any]] | None:
-    """Return the table's entries, or None if the text is not a well-formed entry list.
+    """Return the symbol table's entries, or None if the text is not a well-formed entry list.
 
-    A malformed table is not reported here. The caller passes it through
+    A malformed symbol table is not reported here. The caller passes it through
     unchanged, so the existing resolvedSymbolTable parse reports it the same way
     as for any other job.
     """
@@ -58,7 +58,7 @@ def _entries(json_str: str | None) -> list[dict[str, Any]] | None:
 
 
 def has_env_params(json_str: str | None) -> bool:
-    """True when the table carries at least one ``Env.Param.*`` or ``Env.RawParam.*`` entry."""
+    """True when the symbol table carries an ``Env.Param.*`` or ``Env.RawParam.*`` entry."""
     entries = _entries(json_str)
     return entries is not None and any(
         entry["name"].startswith((ENV_PARAM_PREFIX, ENV_RAW_PARAM_PREFIX)) for entry in entries

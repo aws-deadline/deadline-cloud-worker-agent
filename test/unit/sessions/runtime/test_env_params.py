@@ -45,7 +45,7 @@ def _table(*entries: dict[str, str]) -> str:
 class TestHasEnvParams:
     def test_either_prefix_is_detected(self) -> None:
         assert has_env_params(_table(_JOB_NAME, _FLAVOR))
-        # A PATH value is sent under Env.RawParam only, so a table carrying
+        # A PATH value is sent under Env.RawParam only, so a symbol table carrying
         # only Env.RawParam.* entries is refused by the Python runtime as well.
         assert has_env_params(_table(_JOB_NAME, _RAW))
 
@@ -62,7 +62,7 @@ class TestHasEnvParams:
             '[{"type": "int"}]',
         ],
     )
-    def test_other_and_malformed_tables_have_none(self, table: str | None) -> None:
+    def test_other_and_malformed_symbol_tables_have_none(self, table: str | None) -> None:
         assert not has_env_params(table)
 
 
@@ -90,10 +90,10 @@ class TestRustRuntimeEnvParams:
         with patch.object(rust_module, "OpenJDRustSession", autospec=True) as mock_cls:
             yield mock_cls.return_value
 
-    def test_enter_passes_the_table_unchanged(
+    def test_enter_passes_the_symbol_table_unchanged(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
-        # The session takes the Env.* entries from the table and path-maps
+        # The session takes the Env.* entries from the symbol table and path-maps
         # Env.Param of a PATH value itself.
         table = _table(_COUNT, _FLAVOR, _RAW, _JOB_NAME)
         RustSessionRuntime(runtime_config).enter_environment(
@@ -111,7 +111,7 @@ class TestRustRuntimeEnvParams:
     def test_enter_accepts_pydantic_environment_with_env_params(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
-        """An environment parsed by pydantic still gets its table."""
+        """An environment parsed by pydantic still gets its symbol table."""
         environment = EnvironmentDetails.from_boto(
             {
                 "jobId": "job-1",
@@ -132,11 +132,11 @@ class TestRustRuntimeEnvParams:
         table = session.enter_environment.call_args.kwargs["resolved_symtab"]
         assert json.loads(table.to_json_str()) == [_FLAVOR, _RAW]
 
-    def test_exit_passes_the_table_unchanged(
+    def test_exit_passes_the_symbol_table_unchanged(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
         # The session binds the values the environment was entered with for
-        # onExit, and ignores these entries of the exit table.
+        # onExit, and ignores these entries of the exit symbol table.
         table = _table(_FLAVOR, _RAW, _JOB_NAME)
         RustSessionRuntime(runtime_config).exit_environment(
             identifier="JOB:job-1:Tool@step-1", resolved_symbol_table_json=table
@@ -177,7 +177,7 @@ class TestPythonRuntimeEnvParams:
             PythonSessionRuntime(runtime_config).enter_environment(environment=dict(_RAW_ENV))
         session.enter_environment.assert_not_called()
 
-    def test_refuses_table_with_env_params(
+    def test_refuses_symbol_table_with_env_params(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
         environment = MagicMock()
@@ -188,7 +188,7 @@ class TestPythonRuntimeEnvParams:
             )
         session.enter_environment.assert_not_called()
 
-    def test_refuses_table_with_only_raw_params(
+    def test_refuses_symbol_table_with_only_raw_params(
         self, runtime_config: SessionRuntimeConfig, session: MagicMock
     ) -> None:
         environment = MagicMock()

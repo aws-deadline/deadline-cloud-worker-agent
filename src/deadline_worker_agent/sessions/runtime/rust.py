@@ -369,10 +369,11 @@ class RustSessionRuntime(SessionRuntime):
 
         # Parse the pre-resolved symbol table if the service provided one.
         # ENV_PARAMS: the service sends the Step's effective values for this
-        # environment in this table, as Env.RawParam.<name> for every value
+        # environment in this symbol table, as Env.RawParam.<name> for every value
         # and Env.Param.<name> for every value that isn't a PATH or LIST[PATH].
-        # The session takes them from the table and path-maps Env.Param.<name>
-        # of a PATH value itself, so the table goes to it unchanged.
+        # The session takes them from the symbol table and path-maps
+        # Env.Param.<name> of a PATH value itself, so the symbol table goes to
+        # it unchanged.
         resolved_symtab = _parse_resolved_symtab(resolved_symbol_table_json)
 
         # step_name is a Python-session input; the Rust session receives
@@ -400,7 +401,7 @@ class RustSessionRuntime(SessionRuntime):
         # the two are kept in lockstep on purpose.
         #
         # The session binds the ENV_PARAMS values the environment was entered
-        # with for onExit, and ignores the table's Env.* entries.
+        # with for onExit, and ignores the symbol table's Env.* entries.
         try:
             resolved_symtab = _parse_resolved_symtab(resolved_symbol_table_json)
         except ResolvedSymbolTableError:
