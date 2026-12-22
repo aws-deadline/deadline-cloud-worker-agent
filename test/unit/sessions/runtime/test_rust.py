@@ -1337,6 +1337,31 @@ class TestResolvedSymbolTableForwarding:
         mock_deserialize.assert_not_called()
         mock_session_instance.run_task.assert_not_called()
 
+    def test_enter_without_a_table_is_reported_before_the_decode(
+        self, adapter: RustSessionRuntime, mock_session_instance: MagicMock
+    ) -> None:
+        """An entity with no table whose body also does not decode reports the
+        missing table, as run_task does."""
+        with pytest.raises(MissingResolvedSymbolTableError):
+            adapter.enter_environment(
+                environment={"name": "Bad", "variables": 3}, identifier="JOB:job-1:Bad"
+            )
+        mock_session_instance.enter_environment.assert_not_called()
+
+    def test_enter_replaces_a_resolved_symtab_the_body_carries(
+        self, adapter: RustSessionRuntime, mock_session_instance: MagicMock
+    ) -> None:
+        """The decode's placeholder table wins over one in the body, which the
+        session would not read anyway."""
+        adapter.enter_environment(
+            environment={"name": "WithKey", "variables": {"V": "x"}, "resolvedSymTab": "bad"},
+            identifier="env-1",
+            resolved_symbol_table_json="[]",
+        )
+        native_env = mock_session_instance.enter_environment.call_args.kwargs["environment"]
+        assert native_env.name == "WithKey"
+        assert native_env.resolved_symtab.to_json_str() == "[]"
+
     def test_an_empty_table_is_a_table(
         self, adapter: RustSessionRuntime, mock_session_instance: MagicMock
     ) -> None:

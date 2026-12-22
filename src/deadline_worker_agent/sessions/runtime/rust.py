@@ -377,28 +377,8 @@ class RustSessionRuntime(SessionRuntime):
             if isinstance(environment, dict)
             else environment.model_dump(mode="json", by_alias=True, exclude_none=True)
         )
-        # openjd-model requires a JSON array resolvedSymTab on a Step and each
-        # of its Step Environments. The session takes the Environment's symbol
-        # table from the enter call, not from the Environment, so an empty one
-        # stands in for each here.
-        try:
-            native_environment = deserialize_step(
-                {
-                    "name": "Placeholder",
-                    "script": {"actions": {"onRun": {"command": "true"}}},
-                    "stepEnvironments": [{"resolvedSymTab": [], **environment_dict}],
-                    "resolvedSymTab": [],
-                }
-            ).step_environments[0]
-        except ValueError as e:
-            # The decoder's message names the synthetic Step above and a column in
-            # its JSON, neither of which the user wrote, so name the Environment.
-            raise ValueError(
-                f"The service sent Environment {environment_dict.get('name')!r} in a form "
-                f"this worker could not decode: {e}"
-            ) from e
-
-        # The entity's resolved symbol table, which the session requires.
+        # The entity's resolved symbol table, which the session requires; checked
+        # before the decode, as in run_task, so a missing one is reported as such.
         # ENV_PARAMS: the service sends the Step's effective values for this
         # environment in this symbol table, as Env.RawParam.<name> for every value
         # and Env.Param.<name> for every value that isn't a PATH or LIST[PATH].
@@ -410,9 +390,30 @@ class RustSessionRuntime(SessionRuntime):
             entity=(
                 f"Environment entity {identifier!r}"
                 if identifier is not None
-                else f"Environment {native_environment.name!r}"
+                else f"Environment {environment_dict.get('name')!r}"
             ),
         )
+
+        # openjd-model requires a JSON array resolvedSymTab on a Step and each
+        # of its Step Environments. The session takes the Environment's symbol
+        # table from the enter call, not from the Environment, so an empty one
+        # stands in for each here, replacing any the body carries.
+        try:
+            native_environment = deserialize_step(
+                {
+                    "name": "Placeholder",
+                    "script": {"actions": {"onRun": {"command": "true"}}},
+                    "stepEnvironments": [{**environment_dict, "resolvedSymTab": []}],
+                    "resolvedSymTab": [],
+                }
+            ).step_environments[0]
+        except ValueError as e:
+            # The decoder's message names the synthetic Step above and a column in
+            # its JSON, neither of which the user wrote, so name the Environment.
+            raise ValueError(
+                f"The service sent Environment {environment_dict.get('name')!r} in a form "
+                f"this worker could not decode: {e}"
+            ) from e
 
         # step_name is a Python-session input; the Rust session receives
         # equivalent step context via resolved_symtab.

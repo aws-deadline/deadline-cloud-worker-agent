@@ -153,7 +153,8 @@ class TestRustRuntimeEnvParams:
             match=r"^The service sent Environment 'Tool' in a form this worker could not decode: ",
         ):
             RustSessionRuntime(runtime_config).enter_environment(
-                environment={"name": "Tool", "variables": {"F": 5}}
+                environment={"name": "Tool", "variables": {"F": 5}},
+                resolved_symbol_table_json="[]",
             )
         session.enter_environment.assert_not_called()
 
