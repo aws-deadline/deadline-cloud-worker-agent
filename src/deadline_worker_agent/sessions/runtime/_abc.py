@@ -58,6 +58,19 @@ class ResolvedSymbolTableError(Exception):
     """
 
 
+class MissingResolvedSymbolTableError(ResolvedSymbolTableError):
+    """The service sent a Step or Environment entity without a resolvedSymbolTable,
+    and the Rust session runtime needs one for that action.
+
+    openjd-sessions takes the full symbol table of every Environment it enters and
+    every Task it runs, and builds no job-scope symbol (``Job.Name``, ``Param.*``,
+    ``RawParam.*``) of its own but the path-mapped ``Param.*`` of a PATH or
+    LIST[PATH] Job Parameter. The service sends one for every Step and
+    Environment entity, so a missing one is a service fault, most likely a job
+    created before it did. The message names the entity and carries no payload.
+    """
+
+
 def _attribute_to_adapter(exc: BaseException, adapter: Any) -> None:
     """Tags exc with the kind and session of the adapter it escaped from, if known."""
     if not isinstance(adapter, SessionRuntime):
@@ -148,6 +161,10 @@ class SessionRuntime(ABC):
         ``resolved_symbol_table_json``, as ``Env.RawParam.<name>`` for every value
         and ``Env.Param.<name>`` for every value that is not a PATH or LIST[PATH].
         A runtime that cannot bind them raises EnvironmentParametersUnsupportedError.
+
+        The Rust runtime requires ``resolved_symbol_table_json`` and raises
+        MissingResolvedSymbolTableError, naming ``identifier`` (the Environment
+        entity's ID), without it.
         """
         ...
 
@@ -173,13 +190,16 @@ class SessionRuntime(ABC):
         log_task_banner: bool = True,
         step_name: str | None = None,
         resolved_symbol_table_json: str | None = None,
+        step_id: str | None = None,
     ) -> None:
         """Run a task within the session's active environment(s).
 
         ``resolved_symbol_table_json`` is the authoritative source of
         step-scope EXPR ``let`` values (``StepTemplate.let``, RFC 0005 §3.6):
         the service resolves that scope and serves it in the table, which both
-        runtimes seed as the base of their per-action symbol table.
+        runtimes seed as the base of their per-action symbol table. The Rust
+        runtime requires it and raises MissingResolvedSymbolTableError, naming
+        ``step_id``, the Step entity the table came from, without it.
         """
         ...
 

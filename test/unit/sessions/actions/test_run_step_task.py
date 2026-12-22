@@ -95,6 +95,21 @@ class TestRunStepTaskAction:
         assert env_vars["DEADLINE_SESSIONACTION_ID"] == "action-123"
         assert "DEADLINE_TASK_ID" not in env_vars
 
+    def test_start_passes_the_step_entity_and_its_symbol_table(
+        self, mock_step_details, mock_session, mock_executor
+    ):
+        """The Rust runtime names the Step entity when its symbol table is missing."""
+        mock_step_details.resolved_symbol_table_json = "[]"
+        action = RunStepTaskAction(
+            id="action-123", details=mock_step_details, task_parameter_values={}
+        )
+
+        action.start(session=mock_session, executor=mock_executor)
+
+        call_args = mock_session.run_task.call_args.kwargs
+        assert call_args["step_id"] == "step-123"
+        assert call_args["resolved_symbol_table_json"] == "[]"
+
 
 def _step_details_from_template(template: dict[str, Any], extensions: list[str]) -> StepDetails:
     """Parse a served step template the way BatchGetJobEntity delivers it."""

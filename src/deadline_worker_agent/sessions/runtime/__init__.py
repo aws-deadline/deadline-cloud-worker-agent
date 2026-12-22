@@ -2,6 +2,7 @@
 
 from ._abc import (
     EnvironmentParametersUnsupportedError,
+    MissingResolvedSymbolTableError,
     RawEnvironment,
     ResolvedSymbolTableError,
     SessionRuntime,
@@ -14,6 +15,7 @@ from ..._session_runtime_kind import SessionRuntimeKind
 __all__ = [
     "ActionCallback",
     "EnvironmentParametersUnsupportedError",
+    "MissingResolvedSymbolTableError",
     "RawEnvironment",
     "ResolvedSymbolTableError",
     "SessionRuntimeKind",

@@ -229,7 +229,12 @@ class PythonSessionRuntime(SessionRuntime):
         log_task_banner: bool = True,
         step_name: str | None = None,
         resolved_symbol_table_json: str | None = None,
+        step_id: str | None = None,
     ) -> None:
+        # step_id names the Step entity only in the Rust runtime's error for a
+        # missing table; the v0 session builds job scope itself, so it runs
+        # without one.
+        #
         # Parse the pre-resolved symbol table if the service provided one. The
         # v0 session seeds it first and layers Session.*/Task.* values on top,
         # matching the _v1 (Rust) session. It is the only channel for

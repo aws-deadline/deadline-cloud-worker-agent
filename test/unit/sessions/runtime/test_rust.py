@@ -22,6 +22,7 @@ from deadline_worker_agent.file_system_operations import FileSystemPermissionEnu
 from deadline_worker_agent.sessions.job_entities.environment_details import EnvironmentDetails
 from deadline_worker_agent.sessions.runtime import SessionRuntime, SessionRuntimeConfig
 from deadline_worker_agent.sessions.runtime._abc import (
+    MissingResolvedSymbolTableError,
     ResolvedSymbolTableError,
     SessionRuntimeCrashError,
 )
@@ -242,7 +243,10 @@ class TestRustSessionRuntimeDelegation:
         environment = _build_environment({"name": "DelegE", "variables": {"V": "plain"}})
 
         result = adapter.enter_environment(
-            environment=environment, identifier="job-env-1", os_env_vars={"KEY": "VAL"}
+            environment=environment,
+            identifier="job-env-1",
+            os_env_vars={"KEY": "VAL"},
+            resolved_symbol_table_json="[]",
         )
 
         mock_session_instance.enter_environment.assert_called_once()
@@ -256,7 +260,7 @@ class TestRustSessionRuntimeDelegation:
         assert native_env.variables == {"V": "plain"}
         assert call_kwargs["identifier"] == "job-env-1"
         assert call_kwargs["os_env_vars"] == {"KEY": "VAL"}
-        assert call_kwargs["resolved_symtab"] is None
+        assert call_kwargs["resolved_symtab"].to_json_str() == "[]"
         assert result is mock_session_instance.enter_environment.return_value
 
     def test_enter_environment_omits_step_context_from_rust_session(
@@ -272,6 +276,7 @@ class TestRustSessionRuntimeDelegation:
             os_env_vars={"K": "V"},
             step_name="MyStep",
             step_let_declarations=["label = 'vstudio'"],
+            resolved_symbol_table_json="[]",
         )
 
         mock_session_instance.enter_environment.assert_called_once()
@@ -281,7 +286,7 @@ class TestRustSessionRuntimeDelegation:
         assert set(call_kwargs) == {"environment", "identifier", "os_env_vars", "resolved_symtab"}
         assert call_kwargs["identifier"] == "env-456"
         assert call_kwargs["os_env_vars"] == {"K": "V"}
-        assert call_kwargs["resolved_symtab"] is None
+        assert call_kwargs["resolved_symtab"].to_json_str() == "[]"
 
     def test_exit_environment_when_called_delegates_to_wrapped_session(
         self, adapter: RustSessionRuntime, mock_session_instance: MagicMock
@@ -311,6 +316,7 @@ class TestRustSessionRuntimeDelegation:
                 task_parameter_values=task_params,
                 os_env_vars={"X": "Y"},
                 log_task_banner=False,
+                resolved_symbol_table_json="[]",
             )
 
         # The pydantic step script is serialized, wrapped as a named step, and
@@ -318,8 +324,14 @@ class TestRustSessionRuntimeDelegation:
         step_script.model_dump.assert_called_once_with(
             mode="json", by_alias=True, exclude_none=True
         )
+        # openjd-model requires a resolvedSymTab on the Step; the session takes
+        # the Task's symbol table from the run_task call instead.
         mock_deserialize.assert_called_once_with(
-            {"name": "Placeholder", "script": step_script.model_dump.return_value}
+            {
+                "name": "Placeholder",
+                "script": step_script.model_dump.return_value,
+                "resolvedSymTab": [],
+            }
         )
         mock_session_instance.run_task.assert_called_once()
         run_kwargs = mock_session_instance.run_task.call_args.kwargs
@@ -1259,6 +1271,93 @@ class TestResolvedSymbolTableForwarding:
         mock_logger.error.assert_called_once()
         assert "resolvedSymbolTable" in mock_logger.error.call_args[0][0]
 
+    @pytest.mark.parametrize(
+        ("identifier", "entity"),
+        [
+            ("JOB:job-1:Tool", "Environment entity 'JOB:job-1:Tool'"),
+            (None, "Environment 'SymtabE'"),
+        ],
+    )
+    def test_enter_environment_without_a_table_names_the_entity(
+        self,
+        adapter: RustSessionRuntime,
+        mock_session_instance: MagicMock,
+        identifier: str | None,
+        entity: str,
+    ) -> None:
+        """openjd-sessions requires the full symbol table to enter an Environment,
+        so a missing one fails the enter naming the entity, before the session is
+        called (where it would be the binding's TypeError)."""
+        environment = _build_environment({"name": "SymtabE", "variables": {"V": "plain"}})
+
+        with pytest.raises(MissingResolvedSymbolTableError) as excinfo:
+            adapter.enter_environment(environment=environment, identifier=identifier)
+
+        assert str(excinfo.value) == (
+            f"The service sent {entity} without a resolvedSymbolTable, which the Rust session "
+            "runtime needs to run it. A job created before the service sent one for every Step "
+            "and Environment must be submitted again."
+        )
+        assert isinstance(excinfo.value, ResolvedSymbolTableError)
+        mock_session_instance.enter_environment.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("step_id", "step_name", "entity"),
+        [
+            ("step-abc", "Render", "Step entity 'step-abc'"),
+            (None, "Render", "Step 'Render'"),
+            (None, None, "Step 'Placeholder'"),
+        ],
+    )
+    def test_run_task_without_a_table_names_the_entity(
+        self,
+        adapter: RustSessionRuntime,
+        mock_session_instance: MagicMock,
+        step_id: str | None,
+        step_name: str | None,
+        entity: str,
+    ) -> None:
+        """openjd-sessions requires the full symbol table to run a Task, so a
+        missing one fails the run naming the Step entity, before the script is
+        decoded or the session called."""
+        with (
+            patch.object(rust_module, "deserialize_step") as mock_deserialize,
+            pytest.raises(MissingResolvedSymbolTableError) as excinfo,
+        ):
+            adapter.run_task(
+                step_script=MagicMock(),
+                task_parameter_values={},
+                step_name=step_name,
+                step_id=step_id,
+            )
+
+        assert str(excinfo.value).startswith(
+            f"The service sent {entity} without a resolvedSymbolTable, "
+        )
+        mock_deserialize.assert_not_called()
+        mock_session_instance.run_task.assert_not_called()
+
+    def test_an_empty_table_is_a_table(
+        self, adapter: RustSessionRuntime, mock_session_instance: MagicMock
+    ) -> None:
+        """The service sends "[]" for an action that reads nothing from it."""
+        environment = _build_environment({"name": "SymtabE", "variables": {"V": "plain"}})
+        adapter.enter_environment(
+            environment=environment, identifier="env-1", resolved_symbol_table_json="[]"
+        )
+        with patch.object(rust_module, "deserialize_step"):
+            adapter.run_task(
+                step_script=MagicMock(),
+                task_parameter_values={},
+                resolved_symbol_table_json="[]",
+                step_id="step-1",
+            )
+        for call in (
+            mock_session_instance.enter_environment.call_args,
+            mock_session_instance.run_task.call_args,
+        ):
+            assert call.kwargs["resolved_symtab"].to_json_str() == "[]"
+
     def test_exit_environment_forwards_resolved_symtab_when_json_present(
         self, adapter: RustSessionRuntime, mock_session_instance: MagicMock
     ) -> None:
@@ -1382,6 +1481,7 @@ class TestEnterEnvironmentStepLetInjection:
             environment=environment,
             identifier="env-1",
             step_let_declarations=["val = Param.Base * 3", "label = 'item_' + string(val)"],
+            resolved_symbol_table_json="[]",
         )
 
         mock_session_instance.enter_environment.assert_called_once()
@@ -1410,7 +1510,9 @@ class TestEnterEnvironmentStepLetInjection:
             }
         )
 
-        adapter.enter_environment(environment=environment, identifier="env-1")
+        adapter.enter_environment(
+            environment=environment, identifier="env-1", resolved_symbol_table_json="[]"
+        )
 
         mock_session_instance.enter_environment.assert_called_once()
         native_env = mock_session_instance.enter_environment.call_args.kwargs["environment"]
@@ -1438,6 +1540,7 @@ class TestEnterEnvironmentStepLetInjection:
             environment=environment,
             identifier="env-1",
             step_let_declarations=["val = Param.Base * 3"],
+            resolved_symbol_table_json="[]",
         )
 
         mock_session_instance.enter_environment.assert_called_once()

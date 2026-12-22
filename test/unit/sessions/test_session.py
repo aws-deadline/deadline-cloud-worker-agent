@@ -2899,6 +2899,18 @@ class TestRunTask:
             is resolved_symbol_table_json
         )
 
+    @pytest.mark.parametrize("step_id", [None, "step-abc"])
+    def test_forwards_step_id_to_runtime(
+        self, session: Session, mock_runtime: MagicMock, step_id: str | None
+    ) -> None:
+        # The Rust runtime names the Step entity when its symbol table is missing.
+        session.run_task(
+            step_script=MagicMock(),
+            task_parameter_values=dict[str, ParameterValue](),
+            step_id=step_id,
+        )
+        assert mock_runtime.run_task.call_args.kwargs["step_id"] == step_id
+
 
 class TestRuntimeCrashTelemetry:
     """A SessionRuntimeCrashError surfacing from an action start (WA-7: e.g. a

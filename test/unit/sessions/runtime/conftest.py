@@ -64,6 +64,7 @@ def _make_stub_runtime_class() -> type[SessionRuntime]:
             log_task_banner: bool = True,
             step_name: str | None = None,
             resolved_symbol_table_json: str | None = None,
+            step_id: str | None = None,
         ) -> None:
             return None
 

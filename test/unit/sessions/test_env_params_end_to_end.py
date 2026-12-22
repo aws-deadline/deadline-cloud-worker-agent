@@ -33,15 +33,19 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
+from openjd.model import ParameterValue, ParameterValueType
 from openjd.sessions import ActionState, PathFormat, PathMappingRule
 from openjd.sessions._v1 import SessionRuntimeError
 
 from deadline_worker_agent.api_models import EnvironmentDetailsData
 from deadline_worker_agent.sessions.actions.enter_env import EnterEnvironmentAction
 from deadline_worker_agent.sessions.actions.exit_env import ExitEnvironmentAction
+from deadline_worker_agent.sessions.actions.run_step_task import RunStepTaskAction
 from deadline_worker_agent.sessions.job_entities.environment_details import EnvironmentDetails
+from deadline_worker_agent.sessions.job_entities.step_details import StepDetails
 from deadline_worker_agent.sessions.runtime import (
     EnvironmentParametersUnsupportedError,
+    MissingResolvedSymbolTableError,
     SessionRuntime,
     SessionRuntimeConfig,
 )
@@ -477,5 +481,181 @@ class TestRustRuntimePathMappingRules:
             )
             assert _wait(runtime) == ActionState.SUCCESS
             assert (out / "enter.txt").read_text() == _ENTERED
+        finally:
+            runtime.cleanup()
+
+
+class _TaskSession(_EnvOnlySession):
+    """``_EnvOnlySession`` that also runs Tasks, forwarding as Session.run_task does."""
+
+    def run_task(self, **kwargs: Any) -> None:
+        self._runtime.run_task(**kwargs)
+
+
+def _plain_environment(out: Path, *, table: list[dict[str, Any]] | None) -> EnvironmentDetails:
+    """A job-scope Environment entity of a job without EXPR, as the service sends it."""
+    payload: Any = {
+        "jobId": _JOB_ID,
+        "environmentId": f"JOB:{_JOB_ID}:Plain",
+        "schemaVersion": "jobtemplate-2023-09",
+        "template": {
+            "name": "Plain",
+            "script": {"actions": {"onEnter": _write(out / "enter.txt", "{{Param.Frame}}")}},
+        },
+    }
+    if table is not None:
+        payload["resolvedSymbolTable"] = json.dumps(table)
+    return EnvironmentDetails.from_boto(payload)
+
+
+def _plain_step(out: Path, *, table: list[dict[str, Any]] | None) -> StepDetails:
+    """A Step entity of a job without EXPR, as the service sends it."""
+    payload: Any = {
+        "jobId": _JOB_ID,
+        "stepId": _STEP_ID,
+        "schemaVersion": "jobtemplate-2023-09",
+        "dependencies": [],
+        "template": {
+            "name": "S",
+            "script": {
+                "actions": {
+                    "onRun": _write(
+                        out / "task.txt", "{{Param.Frame}}:{{RawParam.Out}}:{{Param.Out}}"
+                    )
+                }
+            },
+        },
+    }
+    if table is not None:
+        payload["resolvedSymbolTable"] = json.dumps(table)
+    return StepDetails.from_boto(payload)
+
+
+# The job-scope symbol table the service writes for a job without EXPR with an INT Frame
+# of 7 and a PATH Out of /mnt/src/out: Job.Name, RawParam.X for both, Param.X but for PATH.
+_PLAIN_JOB_TABLE: list[dict[str, Any]] = [
+    {"name": "Job.Name", "type": "string", "value": "plain"},
+    {"name": "Param.Frame", "type": "int", "value": "7"},
+    {"name": "RawParam.Frame", "type": "int", "value": "7"},
+    {"name": "RawParam.Out", "type": "string", "value": "/mnt/src/out"},
+]
+
+
+def _plain_config(session_root: Path) -> SessionRuntimeConfig:
+    return dataclasses.replace(
+        _config(session_root, ()),
+        job_parameter_values={
+            "Frame": ParameterValue(type=ParameterValueType.INT, value="7"),
+            "Out": ParameterValue(type=ParameterValueType.PATH, value="/mnt/src/out"),
+        },
+    )
+
+
+class TestRustRuntimeNeedsTheServiceSymbolTable:
+    """openjd-sessions takes the full symbol table of every Environment it enters and
+    every Task it runs, and builds only the path-mapped Param.* of a PATH parameter
+    itself. The service sends one on every Step and Environment entity; the Rust
+    runtime refuses an entity without one, naming it."""
+
+    def test_a_job_without_expr_runs_on_the_service_symbol_table(self, tmp_path: Path) -> None:
+        out = tmp_path / "out"
+        out.mkdir()
+        runtime = RustSessionRuntime(_plain_config(tmp_path / "sessions"))
+        session = cast(Any, _TaskSession(runtime))
+        try:
+            EnterEnvironmentAction(
+                id="sessionaction-1",
+                job_env_id=f"JOB:{_JOB_ID}:Plain",
+                details=_plain_environment(out, table=_PLAIN_JOB_TABLE),
+            ).start(session=session, executor=Mock())  # type: ignore[arg-type]
+            assert _wait(runtime) == ActionState.SUCCESS
+            RunStepTaskAction(
+                id="sessionaction-2",
+                details=_plain_step(
+                    out,
+                    table=_PLAIN_JOB_TABLE
+                    + [{"name": "Step.Name", "type": "string", "value": "S"}],
+                ),
+                task_parameter_values={},
+            ).start(session=session, executor=Mock())  # type: ignore[arg-type]
+            assert _wait(runtime) == ActionState.SUCCESS
+            assert (out / "enter.txt").read_text() == "7"
+            # Param.Out is the session's own, path-mapped; the rest is the service's.
+            assert (out / "task.txt").read_text() == "7:/mnt/src/out:/local/dst/out"
+        finally:
+            runtime.cleanup()
+
+    def test_job_scope_comes_only_from_the_symbol_table(self, tmp_path: Path) -> None:
+        # Why the service writes job scope for a job without EXPR too: with an empty
+        # symbol table the session does not build Param.Frame from its own values.
+        out = tmp_path / "out"
+        out.mkdir()
+        runtime = RustSessionRuntime(_plain_config(tmp_path / "sessions"))
+        try:
+            EnterEnvironmentAction(
+                id="sessionaction-1",
+                job_env_id=f"JOB:{_JOB_ID}:Plain",
+                details=_plain_environment(out, table=[]),
+            ).start(session=cast(Any, _TaskSession(runtime)), executor=Mock())  # type: ignore[arg-type]
+            assert _wait(runtime) == ActionState.FAILED
+            status = runtime.action_status
+            assert status is not None and "Undefined variable: 'Param.Frame'" in str(
+                status.fail_message
+            )
+            assert not (out / "enter.txt").exists()
+        finally:
+            runtime.cleanup()
+
+    def test_an_environment_entity_without_a_table_fails_naming_it(self, tmp_path: Path) -> None:
+        out = tmp_path / "out"
+        out.mkdir()
+        runtime = RustSessionRuntime(_plain_config(tmp_path / "sessions"))
+        try:
+            with pytest.raises(MissingResolvedSymbolTableError) as excinfo:
+                EnterEnvironmentAction(
+                    id="sessionaction-1",
+                    job_env_id=f"JOB:{_JOB_ID}:Plain",
+                    details=_plain_environment(out, table=None),
+                ).start(session=cast(Any, _TaskSession(runtime)), executor=Mock())  # type: ignore[arg-type]
+            assert str(excinfo.value).startswith(
+                f"The service sent Environment entity 'JOB:{_JOB_ID}:Plain' without a "
+                "resolvedSymbolTable, "
+            )
+            assert not (out / "enter.txt").exists()
+        finally:
+            runtime.cleanup()
+
+    def test_a_step_entity_without_a_table_fails_naming_it(self, tmp_path: Path) -> None:
+        out = tmp_path / "out"
+        out.mkdir()
+        runtime = RustSessionRuntime(_plain_config(tmp_path / "sessions"))
+        try:
+            with pytest.raises(MissingResolvedSymbolTableError) as excinfo:
+                RunStepTaskAction(
+                    id="sessionaction-1",
+                    details=_plain_step(out, table=None),
+                    task_parameter_values={},
+                ).start(session=cast(Any, _TaskSession(runtime)), executor=Mock())  # type: ignore[arg-type]
+            assert str(excinfo.value).startswith(
+                f"The service sent Step entity '{_STEP_ID}' without a resolvedSymbolTable, "
+            )
+            assert not (out / "task.txt").exists()
+        finally:
+            runtime.cleanup()
+
+    def test_the_python_runtime_runs_without_one(self, tmp_path: Path) -> None:
+        # Unchanged: the v0 session builds job scope from its own parameter values.
+        out = tmp_path / "out"
+        out.mkdir()
+        runtime = PythonSessionRuntime(_plain_config(tmp_path / "sessions"))
+        session = cast(Any, _TaskSession(runtime))
+        try:
+            EnterEnvironmentAction(
+                id="sessionaction-1",
+                job_env_id=f"JOB:{_JOB_ID}:Plain",
+                details=_plain_environment(out, table=None),
+            ).start(session=session, executor=Mock())  # type: ignore[arg-type]
+            assert _wait(runtime) == ActionState.SUCCESS
+            assert (out / "enter.txt").read_text() == "7"
         finally:
             runtime.cleanup()
