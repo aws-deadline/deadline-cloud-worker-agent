@@ -5,9 +5,10 @@
 #   - a finished PR CI run (Code Quality) on one of the train's own bump PRs (release-train/bump-* branches).
 # A burst of events sends one wake: a newer run cancels an older one still in progress.
 #
-# Needs the CI_TOKEN secret, with permission to run workflows in the train's repository (fine-grained: Actions
-# read/write on it; classic: the workflow scope). Without it this workflow logs a notice and does nothing, and the
-# train still runs on its 10-minute poll. The variable RELEASE_TRAIN_REPO points it at another repository.
+# Uses the release environment's CI_TOKEN secret, which needs permission to run workflows in the train's repository
+# (classic: the repo scope). Without it this workflow logs a notice and does nothing, and the train still runs on
+# its 10-minute poll. The variable RELEASE_TRAIN_REPO points it at another repository. The push and workflow_run
+# events run in the default branch's context, which the release environment's branch policy allows.
 #
 # The job checks out and runs no code from this repository, so a workflow_run for a pull request from a fork cannot
 # run that pull request's code with the token.
@@ -39,6 +40,9 @@ jobs:
           && (startsWith(github.event.workflow_run.name, 'Release: ')
               || startsWith(github.event.workflow_run.head_branch, 'release-train/bump-')))
     runs-on: ubuntu-latest
+    environment:
+      name: release
+      deployment: false # read the secret without recording a deployment on every wake
     timeout-minutes: 5
     steps:
       - name: Run the release train
