@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
+RawEnvironment = dict[str, Any]
+"""An Environment kept in its OpenJD wire form instead of a v2023_09 pydantic model.
+
+Environment entities of jobs that declare the ENV_PARAMS extension arrive in this
+form: the legacy pydantic model does not implement ENV_PARAMS, so the worker does
+not parse them with it. Only the Rust session runtime accepts it.
+"""
+
 
 class SessionRuntimeCrashError(Exception):
     """A non-Exception error from a session runtime (e.g. a Rust panic crossing
@@ -50,6 +58,19 @@ class ResolvedSymbolTableError(Exception):
     """
 
 
+class MissingResolvedSymbolTableError(ResolvedSymbolTableError):
+    """The service sent a Step or Environment entity without a resolvedSymbolTable,
+    and the Rust session runtime needs one for that action.
+
+    openjd-sessions takes the full symbol table of every Environment it enters and
+    every Task it runs, and builds no job-scope symbol (``Job.Name``, ``Param.*``,
+    ``RawParam.*``) of its own but the path-mapped ``Param.*`` of a PATH or
+    LIST[PATH] Job Parameter. The service sends one for every Step and
+    Environment entity, so a missing one is a service fault, most likely a job
+    created before it did. The message names the entity and carries no payload.
+    """
+
+
 def _attribute_to_adapter(exc: BaseException, adapter: Any) -> None:
     """Tags exc with the kind and session of the adapter it escaped from, if known."""
     if not isinstance(adapter, SessionRuntime):
@@ -59,6 +80,19 @@ def _attribute_to_adapter(exc: BaseException, adapter: Any) -> None:
     if kind is None or session_id is None:
         return
     attribute_to_runtime(exc, runtime_kind=kind.value, session_id=session_id)
+
+
+class EnvironmentParametersUnsupportedError(Exception):
+    """The selected session runtime cannot enter an ENV_PARAMS environment.
+
+    ENV_PARAMS (OpenJD RFC 0010) is implemented only by openjd-rs, so only the
+    Rust session runtime can bind ``Env.Param.*`` / ``Env.RawParam.*`` values.
+    On the Python runtime, the worker's Session raises this when asked to enter any
+    Environment of a job that declares ENV_PARAMS, and the Python runtime
+    raises it for an ENV_PARAMS Environment, before anything runs. The enter
+    action fails with a clear cause instead of an "undefined symbol" error from
+    the template.
+    """
 
 
 def convert_runtime_crashes(method: _F) -> _F:
@@ -107,7 +141,7 @@ class SessionRuntime(ABC):
     def enter_environment(
         self,
         *,
-        environment: EnvironmentModel,
+        environment: EnvironmentModel | RawEnvironment,
         identifier: Optional[EnvironmentIdentifier] = None,
         os_env_vars: Optional[dict[str, str]] = None,
         resolved_symbol_table_json: str | None = None,
@@ -121,6 +155,16 @@ class SessionRuntime(ABC):
         environments). A runtime that lifts the environment into a standalone
         document and re-decodes it uses them so references to those names
         resolve; a runtime that never lifts ignores them.
+
+        ``environment`` is a ``RawEnvironment`` for jobs that declare ENV_PARAMS.
+        Such an environment's effective parameter values arrive in
+        ``resolved_symbol_table_json``, as ``Env.RawParam.<name>`` for every value
+        and ``Env.Param.<name>`` for every value that is not a PATH or LIST[PATH].
+        A runtime that cannot bind them raises EnvironmentParametersUnsupportedError.
+
+        The Rust runtime requires ``resolved_symbol_table_json`` and raises
+        MissingResolvedSymbolTableError, naming ``identifier`` (the Environment
+        entity's ID), without it.
         """
         ...
 
@@ -146,13 +190,16 @@ class SessionRuntime(ABC):
         log_task_banner: bool = True,
         step_name: str | None = None,
         resolved_symbol_table_json: str | None = None,
+        step_id: str | None = None,
     ) -> None:
         """Run a task within the session's active environment(s).
 
         ``resolved_symbol_table_json`` is the authoritative source of
         step-scope EXPR ``let`` values (``StepTemplate.let``, RFC 0005 §3.6):
         the service resolves that scope and serves it in the table, which both
-        runtimes seed as the base of their per-action symbol table.
+        runtimes seed as the base of their per-action symbol table. The Rust
+        runtime requires it and raises MissingResolvedSymbolTableError, naming
+        ``step_id``, the Step entity the table came from, without it.
         """
         ...
 

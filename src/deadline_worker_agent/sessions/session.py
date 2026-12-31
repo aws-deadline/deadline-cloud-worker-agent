@@ -62,9 +62,12 @@ from ..aws.deadline import (
     record_runtime_construction_telemetry_event,
     record_runtime_failure_telemetry_event,
 )
-from ._extensions import session_extensions
+from ._extensions import ENV_PARAMS_EXTENSION, session_extensions
 from .runtime._abc import SessionRuntimeCrashError
+from .runtime._env_params import RUST_RUNTIME_REMEDY
 from .runtime import (
+    EnvironmentParametersUnsupportedError,
+    RawEnvironment,
     SessionRuntimeKind,
     SessionRuntime,
     SessionRuntimeConfig,
@@ -897,12 +900,26 @@ class Session:
         self,
         *,
         job_env_id: str,
-        environment: EnvironmentModel,
+        environment: EnvironmentModel | RawEnvironment,
         os_env_vars: Optional[dict[str, str]] = None,
         resolved_symbol_table_json: str | None = None,
         step_name: str | None = None,
         step_let_declarations: list[str] | None = None,
     ) -> None:
+        # ENV_PARAMS exists only in openjd-rs. On the Python runtime, refuse every
+        # Environment of a job that declares it, not just the ones that take
+        # values: refusing only at the first ENV_PARAMS Environment would first run
+        # the onEnter of each Queue Environment ahead of it. A session of such a
+        # job that enters no Environment still runs its Tasks. The Python runtime
+        # also refuses an ENV_PARAMS Environment itself, which covers a Queue
+        # Environment that declares ENV_PARAMS in a job whose own template doesn't.
+        if self._session_runtime_kind is SessionRuntimeKind.PYTHON and ENV_PARAMS_EXTENSION in (
+            self._job_details.extensions or ()
+        ):
+            raise EnvironmentParametersUnsupportedError(
+                "The job uses the ENV_PARAMS extension, which only the Rust session runtime "
+                f"implements. {RUST_RUNTIME_REMEDY}"
+            )
         session_env_id = self._runtime.enter_environment(
             environment=environment,
             identifier=job_env_id,
@@ -1253,6 +1270,7 @@ class Session:
         log_task_banner: bool = True,
         step_name: str | None = None,
         resolved_symbol_table_json: str | None = None,
+        step_id: str | None = None,
     ) -> None:
         self._runtime.run_task(
             step_script=step_script,
@@ -1261,6 +1279,7 @@ class Session:
             log_task_banner=log_task_banner,
             step_name=step_name,
             resolved_symbol_table_json=resolved_symbol_table_json,
+            step_id=step_id,
         )
 
     def _run_attachment_sync_task(

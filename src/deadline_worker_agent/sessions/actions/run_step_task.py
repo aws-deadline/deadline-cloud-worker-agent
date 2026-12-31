@@ -126,4 +126,5 @@ class RunStepTaskAction(OpenjdAction):
             os_env_vars=env_vars,
             step_name=step_template.name,
             resolved_symbol_table_json=self._details.resolved_symbol_table_json,
+            step_id=self._details.step_id,
         )

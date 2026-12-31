@@ -44,7 +44,12 @@ from deadline_worker_agent.file_system_operations import (
 )
 
 from . import SessionRuntime, SessionRuntimeConfig
-from ._abc import ResolvedSymbolTableError, convert_runtime_crashes
+from ._abc import (
+    MissingResolvedSymbolTableError,
+    RawEnvironment,
+    ResolvedSymbolTableError,
+    convert_runtime_crashes,
+)
 from ..._session_runtime_kind import SessionRuntimeKind
 
 if TYPE_CHECKING:
@@ -236,8 +241,10 @@ def _to_rust_model_extensions(
 def _parse_resolved_symtab(json_str: str | None) -> Any:
     """Parse a resolved symbol table JSON string into a SerializedSymbolTable.
 
-    Returns None only when the input is None -- the common, benign case of the
-    service serving no table. A table that is present but unparseable raises
+    Returns None only when the input is None, which only exit_environment
+    accepts: the session then uses the table the Environment was entered with.
+    Enter and run require a table (_require_resolved_symtab). A table that is
+    present but unparseable raises
     ResolvedSymbolTableError rather than degrading to None; see the Python
     adapter's copy for the reasoning. Kept in lockstep with it deliberately: the
     same malformed payload must fail the same way whichever runtime is selected.
@@ -254,6 +261,25 @@ def _parse_resolved_symtab(json_str: str | None) -> Any:
             "The service served a resolvedSymbolTable this worker could not parse "
             f"({type(e).__name__}); step-scope `let` values cannot be resolved"
         ) from e
+
+
+def _require_resolved_symtab(json_str: str | None, *, entity: str) -> Any:
+    """Parse the entity's resolved symbol table, which the Rust session requires.
+
+    openjd-sessions takes the full symbol table of every Environment it enters and
+    every Task it runs: it builds no Job.Name, Param.* or RawParam.* of its own,
+    only the path-mapped Param.* of a PATH or LIST[PATH] Job Parameter. The
+    service sends a table for every Step and Environment entity, so a missing one
+    fails the action here, naming ``entity``, rather than as the binding's
+    TypeError or an undefined symbol later.
+    """
+    if json_str is None:
+        raise MissingResolvedSymbolTableError(
+            f"The service sent {entity} without a resolvedSymbolTable, which the Rust "
+            "session runtime needs to run it. A job created before the service sent one "
+            "for every Step and Environment must be submitted again."
+        )
+    return _parse_resolved_symtab(json_str)
 
 
 class RustSessionRuntime(SessionRuntime):
@@ -317,7 +343,7 @@ class RustSessionRuntime(SessionRuntime):
     def enter_environment(
         self,
         *,
-        environment: EnvironmentModel,
+        environment: EnvironmentModel | RawEnvironment,
         identifier: Optional[EnvironmentIdentifier] = None,
         os_env_vars: Optional[dict[str, str]] = None,
         resolved_symbol_table_json: str | None = None,
@@ -342,18 +368,52 @@ class RustSessionRuntime(SessionRuntime):
         # is what lets a variables-only environment referencing step-scope `let`
         # enter. exclude_none=True is required, not cosmetic: the Rust decoder
         # rejects explicit nulls (OpenJD treats absent and null as equivalent).
-        native_environment = deserialize_step(
-            {
-                "name": "Placeholder",
-                "script": {"actions": {"onRun": {"command": "true"}}},
-                "stepEnvironments": [
-                    environment.model_dump(mode="json", by_alias=True, exclude_none=True)
-                ],
-            }
-        ).step_environments[0]
+        #
+        # An ENV_PARAMS job's environment arrives already in wire form (a
+        # RawEnvironment): the pydantic model does not implement ENV_PARAMS, so
+        # EnvironmentDetails skips it and only this native decode runs.
+        environment_dict = (
+            environment
+            if isinstance(environment, dict)
+            else environment.model_dump(mode="json", by_alias=True, exclude_none=True)
+        )
+        # The entity's resolved symbol table, which the session requires; checked
+        # before the decode, as in run_task, so a missing one is reported as such.
+        # ENV_PARAMS: the service sends the Step's effective values for this
+        # environment in this symbol table, as Env.RawParam.<name> for every value
+        # and Env.Param.<name> for every value that isn't a PATH or LIST[PATH].
+        # The session takes them from the symbol table and path-maps
+        # Env.Param.<name> of a PATH value itself, so the symbol table goes to
+        # it unchanged.
+        resolved_symtab = _require_resolved_symtab(
+            resolved_symbol_table_json,
+            entity=(
+                f"Environment entity {identifier!r}"
+                if identifier is not None
+                else f"Environment {environment_dict.get('name')!r}"
+            ),
+        )
 
-        # Parse the pre-resolved symbol table if the service provided one.
-        resolved_symtab = _parse_resolved_symtab(resolved_symbol_table_json)
+        # openjd-model requires a JSON array resolvedSymTab on a Step and each
+        # of its Step Environments. The session takes the Environment's symbol
+        # table from the enter call, not from the Environment, so an empty one
+        # stands in for each here, replacing any the body carries.
+        try:
+            native_environment = deserialize_step(
+                {
+                    "name": "Placeholder",
+                    "script": {"actions": {"onRun": {"command": "true"}}},
+                    "stepEnvironments": [{**environment_dict, "resolvedSymTab": []}],
+                    "resolvedSymTab": [],
+                }
+            ).step_environments[0]
+        except ValueError as e:
+            # The decoder's message names the synthetic Step above and a column in
+            # its JSON, neither of which the user wrote, so name the Environment.
+            raise ValueError(
+                f"The service sent Environment {environment_dict.get('name')!r} in a form "
+                f"this worker could not decode: {e}"
+            ) from e
 
         # step_name is a Python-session input; the Rust session receives
         # equivalent step context via resolved_symtab.
@@ -378,6 +438,9 @@ class RustSessionRuntime(SessionRuntime):
         # with the same stored table and swallow the same failure, so onExit
         # would never run. See the Python adapter's copy for the full reasoning;
         # the two are kept in lockstep on purpose.
+        #
+        # The session binds the ENV_PARAMS values the environment was entered
+        # with for onExit, and ignores the symbol table's Env.* entries.
         try:
             resolved_symtab = _parse_resolved_symtab(resolved_symbol_table_json)
         except ResolvedSymbolTableError:
@@ -400,9 +463,11 @@ class RustSessionRuntime(SessionRuntime):
         log_task_banner: bool = True,
         step_name: str | None = None,
         resolved_symbol_table_json: str | None = None,
+        step_id: str | None = None,
     ) -> None:
         # step_name: forwarded to the _v1 session so RFC 0008's WrappedStep.Name
-        # resolves correctly inside onWrapTaskRun hooks.
+        # resolves correctly inside onWrapTaskRun hooks. step_id names the Step
+        # entity when its symbol table is missing.
         #
         # The shared action layer hands a pydantic v2023_09 StepScript, but the
         # Rust session needs a native _v1 step. Serialize to the OpenJD wire
@@ -412,15 +477,24 @@ class RustSessionRuntime(SessionRuntime):
         # as ``{"name": ..., "script": ...}`` and unwrap it after decoding.
         # exclude_none=True is required, not cosmetic: the Rust decoder rejects
         # explicit nulls (OpenJD treats absent and null as equivalent).
+        # Checked before decoding the script, so a missing table is reported as
+        # such. The session takes the Task's symbol table from this call, so the
+        # Step's resolvedSymTab, which openjd-model requires, is an empty one.
+        resolved_symtab = _require_resolved_symtab(
+            resolved_symbol_table_json,
+            entity=(
+                f"Step entity {step_id!r}"
+                if step_id is not None
+                else f"Step {step_name or 'Placeholder'!r}"
+            ),
+        )
         native_step_script = deserialize_step(
             {
                 "name": step_name or "Placeholder",
                 "script": step_script.model_dump(mode="json", by_alias=True, exclude_none=True),
+                "resolvedSymTab": [],
             }
         ).script
-
-        # Parse the pre-resolved symbol table if the service provided one.
-        resolved_symtab = _parse_resolved_symtab(resolved_symbol_table_json)
 
         self._session.run_task(
             step_script=native_step_script,
@@ -514,8 +588,17 @@ class RustSessionRuntime(SessionRuntime):
 
     @convert_runtime_crashes
     def extend_path_mapping_rules(self, rules: list[PathMappingRule]) -> None:
-        # The Rust session exposes this as a public method and sorts the rules
-        # by source-path length internally, so no pre-sorting is needed here.
+        # The Rust session keeps the rules in the order given. The matching rule
+        # whose source path has the most path names applies, and between rules
+        # for the same location the one given last wins. So a job attachment
+        # rule added here overrides a storage profile rule from the session's
+        # construction for the same source path (the legacy Python session
+        # keeps the first one instead). That matches where the attachment
+        # files are: the download writes them under the session directory.
+        #
+        # A rule the session rejects (a relative source path, or one over the
+        # size limits) raises SessionRuntimeError and leaves the rules
+        # unchanged; the action that added it fails with the message.
         self._session.extend_path_mapping_rules(
             [_to_rust_path_mapping_rule(rule) for rule in rules]
         )

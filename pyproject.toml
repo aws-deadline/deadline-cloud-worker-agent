@@ -15,9 +15,11 @@ dependencies = [
     "boto3 >= 1.34.75",
     "deadline-job-attachments == 0.3.1",
     # Pinned to patch version due to Host Config Script runner usage of private OpenJD Sessions API.
-    # 0.12.0 or newer is required for `resolved_symtab` on the v0 Session's
-    # enter_environment, exit_environment and run_task; 0.15.0 requires openjd-model 0.15.
-    "openjd-sessions == 0.15.0",
+    # ENV_PARAMS needs 0.16.0: its v1 Session (the Rust session runtime) takes an
+    # Environment's parameter values as Env.RawParam.* / Env.Param.* entries of
+    # `resolved_symtab`, and its enter_environment and run_task require a
+    # `resolved_symtab`. It requires openjd-model >= 0.16, < 0.17.
+    "openjd-sessions == 0.16.0",
     # This package also depends on two openjd-model APIs directly:
     # StepTemplate.resolve_syntax_sugar() (run_step_task.py, for FEATURE_BUNDLE_1
     # simple-action steps) and openjd.expr.SerializedSymbolTable (the runtime
@@ -26,8 +28,10 @@ dependencies = [
     # fold behaviour changed in openjd-model 0.11.9: the produced `script.let` no
     # longer includes step-scope `let`, which now travels exclusively through the
     # service-served resolvedSymbolTable. This package's tests have been adapted
-    # to that contract.
-    "openjd-model >= 0.15, < 0.16",
+    # to that contract. The Rust runtime also needs openjd-model 0.16 for
+    # ModelExtension.from_str("ENV_PARAMS") to resolve, and 0.16 is what
+    # openjd-sessions 0.16.0 requires.
+    "openjd-model >= 0.16, < 0.17",
     # tomli became tomllib in standard library in Python 3.11
     "tomli == 2.0.* ; python_version<'3.11'",
     "tomlkit >= 0.13,< 0.16",
