@@ -15,17 +15,10 @@ dependencies = [
     "boto3 >= 1.34.75",
     "deadline-job-attachments == 0.3.1",
     # Pinned to patch version due to Host Config Script runner usage of private OpenJD Sessions API.
-    # 0.12.0 or newer is required for `resolved_symtab` on the v0 Session's
-    # enter_environment, exit_environment and run_task.
-    #
-    # ENV_PARAMS needs openjd-model 0.16.0 and openjd-sessions 0.16.0, the
-    # release that requires it, whose v1 Session.enter_environment takes the
-    # values as Env.RawParam.* / Env.Param.* entries of `resolved_symtab`.
-    # Neither is on PyPI yet.
-    # Until they are, build both wheels from source and install with them:
-    #   SETUPTOOLS_SCM_PRETEND_VERSION=0.16.0 pip wheel --no-deps -w <dir> \
-    #     <openjd-model-for-python checkout> <openjd-sessions-for-python checkout>
-    #   pip install --find-links <dir> -e .
+    # ENV_PARAMS needs 0.16.0: its v1 Session (the Rust session runtime) takes an
+    # Environment's parameter values as Env.RawParam.* / Env.Param.* entries of
+    # `resolved_symtab`, and its enter_environment and run_task require a
+    # `resolved_symtab`. It requires openjd-model >= 0.16, < 0.17.
     "openjd-sessions == 0.16.0",
     # This package also depends on two openjd-model APIs directly:
     # StepTemplate.resolve_syntax_sugar() (run_step_task.py, for FEATURE_BUNDLE_1
@@ -35,7 +28,9 @@ dependencies = [
     # fold behaviour changed in openjd-model 0.11.9: the produced `script.let` no
     # longer includes step-scope `let`, which now travels exclusively through the
     # service-served resolvedSymbolTable. This package's tests have been adapted
-    # to that contract.
+    # to that contract. The Rust runtime also needs openjd-model 0.16 for
+    # ModelExtension.from_str("ENV_PARAMS") to resolve, and 0.16 is what
+    # openjd-sessions 0.16.0 requires.
     "openjd-model >= 0.16, < 0.17",
     # tomli became tomllib in standard library in Python 3.11
     "tomli == 2.0.* ; python_version<'3.11'",
